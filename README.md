@@ -32,3 +32,7 @@
 ```
 
 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。
+
+## 授权
+
+本项目采用 MIT License，详见 [LICENSE](LICENSE)。
