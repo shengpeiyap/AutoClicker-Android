@@ -13,7 +13,7 @@
 
 ## 使用
 
-1. 安装 APK，打开应用，开启无障碍权限。开关是灰色时：设置 → 应用 → 自动点击 → 右上角 ⋮ → 允许受限制的设置。
+1. 从 [Releases](https://github.com/shengpeiyap/AutoClicker-Android/releases) 下载并安装 APK，打开应用，开启无障碍权限。开关是灰色时：设置 → 应用 → 自动点击 → 右上角 ⋮ → 允许受限制的设置。
 2. 按“显示悬浮控制条”，切到目标应用。
 3. 按 ＋ 添加点并拖到位置上，点一下圆点设置间隔，按 ▶ 开始。
 
@@ -32,6 +32,8 @@
 ```
 
 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。
+
+发布用的签名版本运行 `.\build-release.ps1`，APK 生成在 `dist/`。签名密钥保存在用户目录的 `AndroidKeys/`，不进仓库。
 
 ## 授权
 
