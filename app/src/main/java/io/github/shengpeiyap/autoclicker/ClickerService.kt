@@ -7,6 +7,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Path
@@ -26,6 +27,8 @@ import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Button
+import android.widget.CheckBox
+import android.widget.FrameLayout
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -40,6 +43,9 @@ class ClickerService : AccessibilityService() {
     companion object {
         var instance: ClickerService? = null
             private set
+        // For the recording layer to become click-through. 30 ms was too short on a real phone.
+        private const val FORWARD_DELAY_MS = 100L
+        private const val RECORD_ONLY_MIN_WAIT_MS = 500L
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -64,7 +70,10 @@ class ClickerService : AccessibilityService() {
     private var recordButton: ImageView? = null
     private var modeButton: ImageView? = null
     private var recorded = 0 // actions added by this recording
-    private var forwardedAt = 0L // when the last recorded action finished replaying
+    private var forwarding = true // false: only write the touches down, the app does not get them
+    private var recordedEndAt = 0L // when the app last finished receiving a recorded action
+    private var recordingLabel: TextView? = null
+    private var busy = false // an action is being replayed; touches then are not the user's
 
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -633,30 +642,45 @@ class ClickerService : AccessibilityService() {
         if (running) return
         closeAddMenu()
         closeEditor()
-        if (points.isEmpty()) beginRecording() else askBeforeRecording()
+        askBeforeRecording()
     }
 
     private fun askBeforeRecording() {
-        fun button(label: String, action: () -> Unit) = Button(this).apply {
-            text = label
-            setOnClickListener { action() }
+        var clear: CheckBox? = null
+        fun choice(label: String, explanation: String, forward: Boolean) = Button(this).apply {
+            text = "$label\n$explanation"
+            isAllCaps = false
+            setOnClickListener {
+                val clearFirst = clear?.isChecked == true
+                closeEditor()
+                if (clearFirst) while (points.isNotEmpty()) removePoint(points.lastIndex)
+                forwarding = forward
+                beginRecording()
+            }
         }
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(8))
             background = background(0xFFF5F5F5.toInt(), 14)
             addView(TextView(context).apply {
-                text = "已经有 ${points.size} 个动作，新录的怎么放？"
-                textSize = 16f
+                text = "怎么录？"
+                textSize = 18f
                 setTextColor(Color.BLACK)
             })
-            addView(button("清空后录制") {
-                closeEditor()
-                while (points.isNotEmpty()) removePoint(points.lastIndex)
-                beginRecording()
+            addView(choice("边录边执行", "下面的应用跟着动，每步慢一拍", true))
+            addView(choice("只记录", "没有延迟，下面的应用不动，录完按 ▶", false))
+            if (points.isNotEmpty()) {
+                clear = CheckBox(context).apply {
+                    text = "先清空已有的 ${points.size} 个动作"
+                    setTextColor(Color.BLACK)
+                    buttonTintList = ColorStateList.valueOf(Color.DKGRAY)
+                }
+                addView(clear)
+            }
+            addView(Button(context).apply {
+                text = "取消"
+                setOnClickListener { closeEditor() }
             })
-            addView(button("接在后面") { closeEditor(); beginRecording() })
-            addView(button("取消") { closeEditor() })
         }
         val params = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
@@ -668,26 +692,41 @@ class ClickerService : AccessibilityService() {
 
     /**
      * Android does not let an app watch touches meant for others, so a see-through layer takes
-     * them, and each one is replayed to the app below as soon as the finger lifts.
+     * them. When [forwarding], each one is replayed to the app below as soon as the finger lifts.
      */
     @SuppressLint("ClickableViewAccessibility")
     private fun beginRecording() {
         val controls = bar ?: return
         val barLayout = barParams ?: return
         val classifier = TouchClassifier(ViewConfiguration.get(this).scaledTouchSlop)
-        val layer = View(this).apply {
-            background = GradientDrawable().apply { setStroke(dp(3), Color.RED) }
+        val label = TextView(this).apply {
+            textSize = 14f
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        val layer = FrameLayout(this).apply {
+            addView(label, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+            ).apply { topMargin = dp(40) })
         }
         layer.setOnTouchListener { _, event ->
+            if (busy) return@setOnTouchListener true
             if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) toast("暂时不能录制双指操作")
             classifier.onTouch(event)?.let { record(it, layer) }
             true
         }
         recorder = layer
+        recordingLabel = label
         recorded = 0
-        // The markers would be in the way; they come back when recording ends.
-        markers.flatten().forEach { it.visibility = View.GONE }
-        lines?.visibility = View.GONE
+        // Markers would be in the way of forwarded gestures. Otherwise they stay, to show what
+        // has been recorded, and let touches through to the layer.
+        if (forwarding) {
+            markers.flatten().forEach { it.visibility = View.GONE }
+            lines?.visibility = View.GONE
+        } else {
+            markers.flatten().forEach(::letTouchesThrough)
+        }
+        showBusy(layer, false)
         windows.addView(layer, overlayParams(
             WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
         ))
@@ -696,6 +735,28 @@ class ClickerService : AccessibilityService() {
         windows.addView(controls, barLayout)
         setRecordingLook(true)
         toast("开始录制，做完按红色方块结束")
+    }
+
+    /** Red frame: touch away. Yellow: wait, the last action is still being performed. */
+    private fun showBusy(layer: View, busy: Boolean) {
+        this.busy = busy
+        val color = if (busy) 0xFFFFC107.toInt() else Color.RED
+        layer.background = GradientDrawable().apply { setStroke(dp(if (busy) 6 else 3), color) }
+        recordingLabel?.apply {
+            text = when {
+                busy -> "执行中…请稍等"
+                forwarding -> "录制中：可以操作"
+                else -> "只记录：应用不会有反应"
+            }
+            setTextColor(if (busy) Color.BLACK else Color.WHITE)
+            background = background(color, 16)
+        }
+    }
+
+    private fun letTouchesThrough(view: View) {
+        val params = view.layoutParams as WindowManager.LayoutParams
+        params.flags = params.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        windows.updateViewLayout(view, params)
     }
 
     private fun setRecordingLook(active: Boolean) {
@@ -713,14 +774,22 @@ class ClickerService : AccessibilityService() {
     }
 
     private fun record(touch: Recorded, layer: View) {
-        // The pause since the last replay ended is how long to wait after that action.
+        // The pause since the app had the previous action is how long to wait after it. Without
+        // forwarding the app never reacted meanwhile, so leave it some time when playing.
         if (recorded > 0) {
-            points.last().intervalMs = (touch.downAt - forwardedAt).coerceIn(MIN_INTERVAL_MS, MAX_INTERVAL_MS)
+            val shortest = if (forwarding) MIN_INTERVAL_MS else RECORD_ONLY_MIN_WAIT_MS
+            points.last().intervalMs = (touch.downAt - recordedEndAt).coerceIn(shortest, MAX_INTERVAL_MS)
         }
         points.add(touch.point)
         recorded++
         PointStore.save(this, points)
-        forward(touch.point, layer)
+        if (forwarding) {
+            forward(touch.point, layer)
+        } else {
+            recordedEndAt = touch.upAt
+            addMarker(points.lastIndex)
+            markers.last().forEach(::letTouchesThrough)
+        }
     }
 
     /** Replays one recorded action to the app underneath, letting touches through meanwhile. */
@@ -731,13 +800,13 @@ class ClickerService : AccessibilityService() {
             val through = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             params.flags = if (touchable) params.flags and through.inv() else params.flags or through
             windows.updateViewLayout(layer, params)
+            showBusy(layer, !touchable)
         }
         fun ready() {
-            forwardedAt = SystemClock.uptimeMillis()
+            recordedEndAt = SystemClock.uptimeMillis()
             setTouchable(true)
         }
         setTouchable(false)
-        // Give the layer a moment to become click-through.
         handler.postDelayed({
             if (recorder === layer) {
                 gesture(point, run, ::ready) {
@@ -745,12 +814,13 @@ class ClickerService : AccessibilityService() {
                     toast("这一步没能传给下面的应用")
                 }
             }
-        }, 100)
+        }, FORWARD_DELAY_MS)
     }
 
     private fun stopRecording() {
         val layer = recorder ?: return
         recorder = null
+        recordingLabel = null
         windows.removeView(layer)
         markers.flatten().forEach(windows::removeView)
         markers.clear()

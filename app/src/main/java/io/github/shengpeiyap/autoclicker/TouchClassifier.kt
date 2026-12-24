@@ -4,8 +4,8 @@ import android.view.MotionEvent
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-/** A finger's touch turned into an action, with when it went down (uptime). */
-data class Recorded(val point: ClickPoint, val downAt: Long)
+/** A finger's touch turned into an action, with when it went down and up (uptime). */
+data class Recorded(val point: ClickPoint, val downAt: Long, val upAt: Long)
 
 /** Sorts one-finger touches into tap, long press, swipe or drag. Movements become straight lines. */
 class TouchClassifier(private val slop: Int) {
@@ -29,7 +29,7 @@ class TouchClassifier(private val slop: Int) {
             MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> active = false
             MotionEvent.ACTION_UP -> if (active) {
                 active = false
-                return Recorded(action(event), downAt)
+                return Recorded(action(event), downAt, event.eventTime)
             }
         }
         return null
