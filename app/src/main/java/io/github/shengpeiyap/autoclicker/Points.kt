@@ -111,7 +111,7 @@ const val MAX_HOLD_MS = 60_000L // the longest gesture Android accepts
 
 /** Points are saved after every change and restored the next time. */
 object PointStore {
-    private fun preferences(context: Context) =
+    internal fun preferences(context: Context) =
         context.getSharedPreferences("points", Context.MODE_PRIVATE)
 
     /** True: run the actions in order, round after round. False: each on its own timer. */
@@ -119,6 +119,7 @@ object PointStore {
 
     fun saveSequence(context: Context, sequence: Boolean) {
         preferences(context).edit().putBoolean("sequence", sequence).apply()
+        ProfileStore.update(context)
     }
 
     fun load(context: Context): MutableList<ClickPoint> = try {
@@ -161,5 +162,6 @@ object PointStore {
             array.put(item)
         }
         preferences(context).edit().putString("points", array.toString()).apply()
+        ProfileStore.update(context)
     }
 }

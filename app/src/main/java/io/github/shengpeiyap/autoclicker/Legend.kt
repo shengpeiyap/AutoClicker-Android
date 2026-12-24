@@ -16,6 +16,7 @@ private val LEGEND = listOf(
     R.drawable.ic_sequence to "顺序执行：按 1→2→3 一圈一圈做",
     R.drawable.ic_add to "添加动作：单击、长按、滑动、拖拽、画线、缩放",
     R.drawable.ic_delete to "删除最后一个动作",
+    R.drawable.ic_folder to "方案：把这套动作另存、载入、删除",
     R.drawable.ic_close to "关闭控制条",
 )
 

@@ -32,6 +32,7 @@ import android.widget.FrameLayout
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import kotlin.math.abs
@@ -166,7 +167,7 @@ class ClickerService : AccessibilityService() {
             val screen = resources.displayMetrics
             // Clamped, so a position saved in another orientation stays reachable.
             x = saved.getInt("x", dp(8)).coerceIn(0, screen.widthPixels - dp(48))
-            y = saved.getInt("y", dp(160)).coerceIn(0, screen.heightPixels - dp(336))
+            y = saved.getInt("y", dp(160)).coerceIn(0, screen.heightPixels - dp(384))
         }
 
         val handle = barButton(R.drawable.ic_move, "拖动控制条")
@@ -197,15 +198,16 @@ class ClickerService : AccessibilityService() {
                 removePoint(points.lastIndex)
             }
         }
+        val profiles = barButton(R.drawable.ic_folder, "方案").apply { setOnClickListener { showProfiles() } }
         val close = barButton(R.drawable.ic_close, "关闭控制条").apply { setOnClickListener { hideControls() } }
-        listOf(handle, play, record, mode, add, remove, close).forEach(layout::addView)
+        listOf(handle, play, record, mode, add, remove, profiles, close).forEach(layout::addView)
 
         playButton = play
         recordButton = record
         modeButton = mode
         barParams = params
         editButtons.clear()
-        editButtons.addAll(listOf(record, mode, add, remove, close))
+        editButtons.addAll(listOf(record, mode, add, remove, profiles, close))
         bar = layout
         points.clear()
         points.addAll(PointStore.load(this))
@@ -654,6 +656,144 @@ class ClickerService : AccessibilityService() {
         editor = null
     }
 
+    // ---- profiles ----
+
+    /** Empties the working set. A saved profile keeps its actions. */
+    private fun newSet() {
+        ProfileStore.detach(this)
+        points.clear()
+        PointStore.save(this, points)
+        reload()
+    }
+
+    private fun openProfile(name: String) {
+        ProfileStore.open(this, name)
+        points.clear()
+        points.addAll(PointStore.load(this))
+        sequence = PointStore.loadSequence(this)
+        modeButton?.setImageResource(modeIcon())
+        modeButton?.contentDescription = modeName()
+        reload()
+    }
+
+    private fun reload() {
+        markers.flatten().forEach(windows::removeView)
+        markers.clear()
+        points.indices.forEach(::addMarker)
+        lines?.invalidate()
+    }
+
+    private fun showProfiles() {
+        if (running) return
+        closeAddMenu()
+        closeEditor()
+        val current = ProfileStore.current(this)
+        // Loading or emptying would lose actions that belong to no profile: ask twice then.
+        val unsaved = current == null && points.isNotEmpty()
+
+        fun caption(value: String, size: Float = 14f) = TextView(this).apply {
+            text = value
+            textSize = size
+            setTextColor(Color.BLACK)
+        }
+        fun button(label: String, action: (Button) -> Unit) = Button(this).apply {
+            text = label
+            isAllCaps = false
+            setOnClickListener { action(this) }
+        }
+        /** The first press only changes the label, to [warning]. */
+        fun confirmed(label: String, warning: String?, action: () -> Unit): Button {
+            var asked = false
+            return button(label) {
+                if (warning == null || asked) {
+                    action()
+                } else {
+                    asked = true
+                    it.text = warning
+                }
+            }
+        }
+        val row = { LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
+
+        val name = EditText(this).apply {
+            hint = "给这套动作起个名字"
+            setText(current)
+            isSingleLine = true
+            setTextColor(Color.BLACK)
+            setHintTextColor(Color.GRAY)
+        }
+        var overwriting: String? = null
+        val save = button("另存为") {
+            val chosen = name.text.toString().trim()
+            when {
+                chosen.isEmpty() -> toast("请先输入名字")
+                points.isEmpty() -> toast("还没有动作可以保存")
+                chosen != current && chosen != overwriting && chosen in ProfileStore.names(this) -> {
+                    overwriting = chosen
+                    toast("已有“$chosen”，再按一次覆盖它")
+                }
+                else -> {
+                    ProfileStore.saveAs(this, chosen)
+                    closeEditor()
+                    toast("已保存“$chosen”")
+                }
+            }
+        }
+
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val names = ProfileStore.names(this)
+        for (saved in names) {
+            list.addView(LinearLayout(this).apply {
+                val mark = if (saved == current) "✓ " else ""
+                val label = "$mark$saved（${ProfileStore.size(context, saved)}）"
+                addView(confirmed(label, if (unsaved) "再按一次（会丢当前）" else null) {
+                    openProfile(saved)
+                    closeEditor()
+                    toast("已载入“$saved”")
+                }, row())
+                addView(confirmed("删除", "确定删除？") {
+                    ProfileStore.delete(context, saved)
+                    showProfiles()
+                }, LinearLayout.LayoutParams(dp(88), LinearLayout.LayoutParams.WRAP_CONTENT))
+            })
+        }
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(8))
+            background = background(0xFFF5F5F5.toInt(), 14)
+            addView(caption("方案", 18f))
+            addView(caption(if (current == null) "当前动作还没保存" else "当前：$current（改动会自动存进去）"))
+            addView(name)
+            addView(save)
+            if (names.isEmpty()) {
+                addView(caption("还没有保存过方案"))
+            } else {
+                addView(caption("点名字载入"))
+                // A long list scrolls, so the buttons below stay on screen.
+                addView(ScrollView(context).apply { addView(list) }, LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    if (names.size > 4) dp(200) else LinearLayout.LayoutParams.WRAP_CONTENT,
+                ))
+            }
+            addView(LinearLayout(context).apply {
+                addView(confirmed("新建空白", if (unsaved) "再按一次（会丢当前）" else null) {
+                    newSet()
+                    closeEditor()
+                }, row())
+                addView(button("关闭") { closeEditor() }, row())
+            })
+        }
+        // Focusable so the keyboard can open; kept near the top so it is not covered.
+        val params = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT).apply {
+            flags = flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(64)
+        }
+        editor = panel
+        windows.addView(panel, params)
+    }
+
     // ---- recording ----
 
     private fun toggleRecording() {
@@ -675,7 +815,7 @@ class ClickerService : AccessibilityService() {
             setOnClickListener {
                 val clearFirst = clear?.isChecked == true
                 closeEditor()
-                if (clearFirst) while (points.isNotEmpty()) removePoint(points.lastIndex)
+                if (clearFirst) newSet()
                 forwarding = forward
                 beginRecording()
             }
@@ -693,7 +833,9 @@ class ClickerService : AccessibilityService() {
             addView(choice("只记录", "没有延迟，下面的应用不动，录完按 ▶", false))
             if (points.isNotEmpty()) {
                 clear = CheckBox(context).apply {
-                    text = "先清空已有的 ${points.size} 个动作"
+                    val name = ProfileStore.current(context)
+                    text = if (name == null) "先清空已有的 ${points.size} 个动作（还没保存）"
+                    else "录成新的一套（“$name”保留不变）"
                     setTextColor(Color.BLACK)
                     buttonTintList = ColorStateList.valueOf(Color.DKGRAY)
                 }
