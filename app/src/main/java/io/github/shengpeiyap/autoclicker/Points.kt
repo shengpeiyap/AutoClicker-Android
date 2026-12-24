@@ -1,13 +1,15 @@
 package io.github.shengpeiyap.autoclicker
 
 import android.content.Context
+import android.graphics.PointF
 import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
  * One repeated action, in screen pixels: a tap or long press at (x, y),
- * or a swipe from there to (endX, endY).
+ * a swipe from there to (endX, endY), or a pinch centred on (x, y) with one
+ * finger at (endX, endY) and the other mirrored across the centre.
  */
 data class ClickPoint(
     var x: Int,
@@ -17,23 +19,48 @@ data class ClickPoint(
     var endX: Int? = null,
     var endY: Int? = null,
     var holdBeforeMs: Long = 0, // swipes only: press the start this long, then drag
+    var zoom: Int = 0, // pinches only: -1 fingers move together, 1 apart
 ) {
-    val isSwipe get() = endX != null && endY != null
+    val hasEnd get() = endX != null && endY != null
+    val isPinch get() = hasEnd && zoom != 0
+    val isSwipe get() = hasEnd && zoom == 0
+
+    /** Where each of the two fingers of a pinch starts and finishes. */
+    fun pinchFingers(): List<Pair<PointF, PointF>> {
+        val dx = endX!! - x
+        val dy = endY!! - y
+        return listOf(1, -1).map { side ->
+            val outer = PointF((x + side * dx).toFloat(), (y + side * dy).toFloat())
+            val inner = PointF(x + side * dx * PINCH_INNER, y + side * dy * PINCH_INNER)
+            if (zoom < 0) outer to inner else inner to outer
+        }
+    }
 }
+
+const val PINCH_INNER = 0.2f // the fingers never meet: this far from the centre
+const val PINCH_MS = 500L
 
 /** What the user picks; stored only through the fields of [ClickPoint]. */
 enum class ActionType(val label: String, val icon: Int) {
     TAP("单击", R.drawable.ic_tap),
     LONG_PRESS("长按", R.drawable.ic_long_press),
     SWIPE("滑动", R.drawable.ic_swipe),
-    DRAG("拖拽", R.drawable.ic_drag); // long press the start, then move
+    DRAG("拖拽", R.drawable.ic_drag), // long press the start, then move
+    ZOOM_OUT("缩小", R.drawable.ic_zoom_out),
+    ZOOM_IN("放大", R.drawable.ic_zoom_in);
 
     val moves get() = this == SWIPE || this == DRAG
+    val zoom get() = when (this) {
+        ZOOM_OUT -> -1
+        ZOOM_IN -> 1
+        else -> 0
+    }
     val defaultHoldMs get() = when (this) {
         TAP -> TAP_MS
         LONG_PRESS -> LONG_PRESS_MS
         SWIPE -> SWIPE_MS
         DRAG -> DRAG_MOVE_MS
+        ZOOM_OUT, ZOOM_IN -> PINCH_MS
     }
     val defaultHoldBeforeMs get() = if (this == DRAG) DRAG_HOLD_MS else 0L
 
@@ -45,6 +72,7 @@ enum class ActionType(val label: String, val icon: Int) {
 
 val ClickPoint.type
     get() = when {
+        isPinch -> if (zoom < 0) ActionType.ZOOM_OUT else ActionType.ZOOM_IN
         isSwipe -> if (holdBeforeMs > 0) ActionType.DRAG else ActionType.SWIPE
         holdMs >= LONG_PRESS_FROM_MS -> ActionType.LONG_PRESS
         else -> ActionType.TAP
@@ -77,15 +105,16 @@ object PointStore {
         val array = JSONArray(preferences(context).getString("points", "[]"))
         MutableList(array.length()) {
             val item = array.getJSONObject(it)
-            val swipe = item.has("endX") && item.has("endY")
+            val hasEnd = item.has("endX") && item.has("endY")
             ClickPoint(
                 item.getInt("x"), item.getInt("y"),
                 item.getLong("interval").coerceIn(MIN_INTERVAL_MS, MAX_INTERVAL_MS),
                 // Points saved by 0.1.0 have no "hold".
                 item.optLong("hold", TAP_MS).coerceIn(MIN_HOLD_MS, MAX_HOLD_MS),
-                if (swipe) item.getInt("endX") else null,
-                if (swipe) item.getInt("endY") else null,
+                if (hasEnd) item.getInt("endX") else null,
+                if (hasEnd) item.getInt("endY") else null,
                 item.optLong("before", 0).coerceIn(0, MAX_HOLD_MS),
+                item.optInt("zoom", 0).coerceIn(-1, 1),
             )
         }
     } catch (error: org.json.JSONException) {
@@ -97,7 +126,10 @@ object PointStore {
         points.forEach {
             val item = JSONObject().put("x", it.x).put("y", it.y)
                 .put("interval", it.intervalMs).put("hold", it.holdMs)
-            if (it.isSwipe) item.put("endX", it.endX).put("endY", it.endY).put("before", it.holdBeforeMs)
+            if (it.hasEnd) {
+                item.put("endX", it.endX).put("endY", it.endY)
+                    .put("before", it.holdBeforeMs).put("zoom", it.zoom)
+            }
             array.put(item)
         }
         preferences(context).edit().putString("points", array.toString()).apply()

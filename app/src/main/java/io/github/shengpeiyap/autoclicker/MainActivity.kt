@@ -48,7 +48,7 @@ class MainActivity : Activity() {
         text("控制条上的图标", 18f)
         content.addView(legend(this, status.currentTextColor))
         text(
-            "\n把红色圆点拖到位置上（滑动和拖拽从数字圆点移向“终”圆点）。点一下圆点可以改动作类型和时间，设置会自动保存。\n\n" +
+            "\n把红色圆点拖到位置上（滑动和拖拽从数字圆点移向“终”圆点；缩小和放大时数字圆点是中心，“指”圆点决定两根手指的位置和距离）。点一下圆点可以改动作类型和时间，设置会自动保存。\n\n" +
                 "只能点屏幕上正在显示的画面，熄屏或旋转屏幕会停止。部分游戏禁止使用连点器，请自行确认规则。",
         )
         setContentView(ScrollView(this).apply {
