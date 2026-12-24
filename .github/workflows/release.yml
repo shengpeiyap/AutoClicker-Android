@@ -1,0 +1,63 @@
+name: Release
+
+# Pushing a tag such as v0.2.0 builds a signed APK and publishes it.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    env:
+      # SHA-256 of the release certificate (public). A different key could not update
+      # the app people already have, so the build refuses it.
+      CERT_SHA256: 625e48586acc996e80b06f0c366b19867e093185467f13951fea95c21925fc3f
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the tag matches versionName
+        run: |
+          version=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match versionName $version"
+            exit 1
+          fi
+          echo "APK=AutoClicker-Android-$version.apk" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Build the signed APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.AUTOCLICKER_KEYSTORE_BASE64 }}
+          AUTOCLICKER_KEY_PASSWORD: ${{ secrets.AUTOCLICKER_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$AUTOCLICKER_KEY_PASSWORD" ]; then
+            echo "The signing secrets are not set"
+            exit 1
+          fi
+          export AUTOCLICKER_KEYSTORE="$RUNNER_TEMP/release.jks"
+          trap 'rm -f "$AUTOCLICKER_KEYSTORE"' EXIT
+          echo "$KEYSTORE_BASE64" | base64 -di > "$AUTOCLICKER_KEYSTORE"
+          ./gradlew --no-daemon assembleRelease
+          mkdir dist
+          cp app/build/outputs/apk/release/app-release.apk "dist/$APK"
+
+      - name: Verify the signature
+        run: |
+          tools=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$tools/apksigner" verify --print-certs "dist/$APK" | tee certs.txt
+          grep -q "certificate SHA-256 digest: $CERT_SHA256" certs.txt
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" "dist/$APK"
+          --title "AutoClicker for Android ${GITHUB_REF_NAME#v}"
+          --generate-notes --verify-tag
