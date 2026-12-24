@@ -1,0 +1,42 @@
+package io.github.shengpeiyap.autoclicker
+
+import android.content.Context
+import android.content.res.ColorStateList
+import android.view.Gravity
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import kotlin.math.roundToInt
+
+private val LEGEND = listOf(
+    R.drawable.ic_move to "按住拖动控制条",
+    R.drawable.ic_play to "开始；运行时变成 ■ 停止",
+    R.drawable.ic_timer to "独立计时：每个动作按自己的间隔做",
+    R.drawable.ic_sequence to "顺序执行：按 1→2→3 一圈一圈做",
+    R.drawable.ic_add to "添加动作：单击、长按、滑动、拖拽",
+    R.drawable.ic_delete to "删除最后一个动作",
+    R.drawable.ic_close to "关闭控制条",
+)
+
+/** One row per bar icon with what it does. */
+fun legend(context: Context, color: Int) = LinearLayout(context).apply {
+    orientation = LinearLayout.VERTICAL
+    val density = resources.displayMetrics.density
+    fun dp(value: Int) = (value * density).roundToInt()
+    for ((icon, meaning) in LEGEND) {
+        addView(LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+            addView(ImageView(context).apply {
+                setImageResource(icon)
+                imageTintList = ColorStateList.valueOf(color)
+            }, LinearLayout.LayoutParams(dp(24), dp(24)))
+            addView(TextView(context).apply {
+                text = meaning
+                textSize = 14f
+                setTextColor(color)
+                setPadding(dp(12), 0, 0, 0)
+            })
+        })
+    }
+}

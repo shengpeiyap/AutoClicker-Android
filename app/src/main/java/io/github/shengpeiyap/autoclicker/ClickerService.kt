@@ -26,6 +26,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -46,8 +47,10 @@ class ClickerService : AccessibilityService() {
     private val markers = mutableListOf<List<TextView>>() // start, and end for a swipe
     private var lines: SwipeLines? = null
     private val editButtons = mutableListOf<View>()
+    private var barParams: WindowManager.LayoutParams? = null
+    private var addMenu: View? = null
     private var bar: LinearLayout? = null
-    private var playButton: TextView? = null
+    private var playButton: ImageView? = null
     private var editor: View? = null
     private var running = false
     private var run = 0 // callbacks from an earlier run are ignored
@@ -113,15 +116,18 @@ class ClickerService : AccessibilityService() {
         cornerRadius = dp(radius).toFloat()
     }
 
-    private fun modeSymbol() = if (sequence) "序" else "独"
+    private fun modeIcon() = if (sequence) R.drawable.ic_sequence else R.drawable.ic_timer
 
-    private fun barButton(symbol: String, description: String) = TextView(this).apply {
-        text = symbol
+    /** Long pressing any button says what it does. */
+    private fun barButton(icon: Int, description: String) = ImageView(this).apply {
+        setImageResource(icon)
         contentDescription = description
-        textSize = 22f
-        gravity = Gravity.CENTER
-        setTextColor(Color.WHITE)
+        setPadding(dp(12), dp(12), dp(12), dp(12))
         layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        setOnLongClickListener {
+            toast(contentDescription.toString())
+            true
+        }
     }
 
     fun showControls() {
@@ -137,33 +143,43 @@ class ClickerService : AccessibilityService() {
             val screen = resources.displayMetrics
             // Clamped, so a position saved in another orientation stays reachable.
             x = saved.getInt("x", dp(8)).coerceIn(0, screen.widthPixels - dp(48))
-            y = saved.getInt("y", dp(160)).coerceIn(0, screen.heightPixels - dp(336))
+            y = saved.getInt("y", dp(160)).coerceIn(0, screen.heightPixels - dp(288))
         }
 
-        val handle = barButton("≡", "拖动控制条")
+        val handle = barButton(R.drawable.ic_move, "拖动控制条")
         makeDraggable(handle, layout, params, onDrop = {
             getSharedPreferences("bar", Context.MODE_PRIVATE).edit()
                 .putInt("x", params.x).putInt("y", params.y).apply()
-        }, onTap = {})
-        val play = barButton("▶", "开始或停止").apply { setOnClickListener { if (running) stop() else start() } }
+        }, onTap = {}, onMove = ::closeAddMenu)
+        val play = barButton(R.drawable.ic_play, "开始或停止").apply {
+            setOnClickListener { if (running) stop() else start() }
+        }
         sequence = PointStore.loadSequence(this)
-        val mode = barButton(modeSymbol(), "切换执行模式")
+        val mode = barButton(modeIcon(), modeName())
         mode.setOnClickListener {
+            closeAddMenu()
+            closeEditor()
             sequence = !sequence
             PointStore.saveSequence(this, sequence)
-            mode.text = modeSymbol()
-            closeEditor()
-            toast(if (sequence) "顺序执行：按 1→2→3 一圈一圈做" else "独立计时：每个动作按自己的间隔做")
+            mode.setImageResource(modeIcon())
+            mode.contentDescription = modeName()
+            toast(modeName())
         }
-        val add = barButton("＋", "添加点击点").apply { setOnClickListener { addPoint() } }
-        val swipe = barButton("⇢", "添加滑动").apply { setOnClickListener { addSwipe() } }
-        val remove = barButton("－", "删除最后一个动作").apply { setOnClickListener { removePoint(points.lastIndex) } }
-        val close = barButton("✕", "关闭控制条").apply { setOnClickListener { hideControls() } }
-        listOf(handle, play, mode, add, swipe, remove, close).forEach(layout::addView)
+        val add = barButton(R.drawable.ic_add, "添加动作").apply { setOnClickListener { toggleAddMenu() } }
+        val remove = barButton(R.drawable.ic_delete, "删除最后一个动作").apply {
+            setOnClickListener {
+                closeAddMenu()
+                closeEditor()
+                removePoint(points.lastIndex)
+            }
+        }
+        val close = barButton(R.drawable.ic_close, "关闭控制条").apply { setOnClickListener { hideControls() } }
+        listOf(handle, play, mode, add, remove, close).forEach(layout::addView)
 
         playButton = play
+        barParams = params
         editButtons.clear()
-        editButtons.addAll(listOf(mode, add, swipe, remove, close))
+        editButtons.addAll(listOf(mode, add, remove, close))
         bar = layout
         points.clear()
         points.addAll(PointStore.load(this))
@@ -175,10 +191,12 @@ class ClickerService : AccessibilityService() {
         ).apply { flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE })
         windows.addView(layout, params)
         points.indices.forEach(::addMarker)
+        if (!getSharedPreferences("bar", Context.MODE_PRIVATE).getBoolean("legend", false)) showLegend()
     }
 
     fun hideControls() {
         stop()
+        closeAddMenu()
         closeEditor()
         markers.flatten().forEach(windows::removeView)
         markers.clear()
@@ -233,13 +251,24 @@ class ClickerService : AccessibilityService() {
     }
 
     private fun addMarker(index: Int) {
+        markers.add(makeMarkers(index))
+        lines?.invalidate()
+    }
+
+    private fun rebuildMarker(index: Int) {
+        markers[index].forEach(windows::removeView)
+        markers[index] = emptyList()
+        markers[index] = makeMarkers(index)
+        lines?.invalidate()
+    }
+
+    private fun makeMarkers(index: Int): List<TextView> {
         val point = points[index]
         val views = mutableListOf(makeMarker(index, point.x, point.y, isEnd = false))
         val endX = point.endX
         val endY = point.endY
         if (endX != null && endY != null) views.add(makeMarker(index, endX, endY, isEnd = true))
-        markers.add(views)
-        lines?.invalidate()
+        return views
     }
 
     private fun label(index: Int, isEnd: Boolean) = if (isEnd) "${index + 1}终" else "${index + 1}"
@@ -287,15 +316,107 @@ class ClickerService : AccessibilityService() {
         return metrics.widthPixels / 2 to metrics.heightPixels / 3 + offset
     }
 
-    private fun addPoint() {
-        val (x, y) = newCenter()
-        add(ClickPoint(x, y))
+    /** Start and end of a new movement: an upward one, the most common. */
+    private fun changeType(point: ClickPoint, type: ActionType) {
+        if (!type.moves) {
+            point.endX = null
+            point.endY = null
+        } else if (!point.isSwipe) {
+            point.endX = point.x
+            point.endY = (point.y - dp(200)).coerceAtLeast(0)
+        }
     }
 
-    private fun addSwipe() {
+    private fun addAction(type: ActionType) {
         val (x, y) = newCenter()
-        // Starts as an upward swipe, the most common one.
-        add(ClickPoint(x, y + dp(200), holdMs = SWIPE_MS, endX = x, endY = y))
+        val point = ClickPoint(x, if (type.moves) y + dp(200) else y)
+        changeType(point, type)
+        point.holdMs = type.defaultHoldMs
+        point.holdBeforeMs = type.defaultHoldBeforeMs
+        add(point)
+    }
+
+    // ---- menu of the add button ----
+
+    private fun toggleAddMenu() {
+        if (addMenu != null) {
+            closeAddMenu()
+            return
+        }
+        val anchor = barParams ?: return
+        closeEditor()
+        val menu = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = background(0xF2333333.toInt(), 14)
+        }
+        for (type in ActionType.available) {
+            menu.addView(LinearLayout(this).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(12), 0, dp(12), 0)
+                contentDescription = "添加${type.label}"
+                addView(ImageView(context).apply { setImageResource(type.icon) }, LinearLayout.LayoutParams(dp(24), dp(24)))
+                addView(TextView(context).apply {
+                    text = type.label
+                    textSize = 16f
+                    setTextColor(Color.WHITE)
+                    setPadding(dp(12), 0, 0, 0)
+                })
+                setOnClickListener {
+                    closeAddMenu()
+                    addAction(type)
+                }
+            }, LinearLayout.LayoutParams(dp(120), dp(48)))
+        }
+        val screen = resources.displayMetrics
+        val height = dp(48) * ActionType.available.size
+        val params = overlayParams(dp(120), WindowManager.LayoutParams.WRAP_CONTENT).apply {
+            // Beside the add button, on whichever side has room.
+            x = if (anchor.x < screen.widthPixels / 2) anchor.x + dp(56) else anchor.x - dp(128)
+            y = (anchor.y + dp(144)).coerceIn(0, maxOf(0, screen.heightPixels - height))
+        }
+        addMenu = menu
+        windows.addView(menu, params)
+    }
+
+    private fun closeAddMenu() {
+        addMenu?.let(windows::removeView)
+        addMenu = null
+    }
+
+    // ---- first run ----
+
+    private fun showLegend() {
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(8))
+            background = background(0xFFF5F5F5.toInt(), 14)
+            addView(TextView(context).apply {
+                text = "控制条上的图标"
+                textSize = 18f
+                setTextColor(Color.BLACK)
+                setPadding(0, 0, 0, dp(8))
+            })
+            addView(legend(context, Color.BLACK))
+            addView(TextView(context).apply {
+                text = "长按任意图标可以再看说明。"
+                textSize = 13f
+                setTextColor(Color.DKGRAY)
+                setPadding(0, dp(8), 0, 0)
+            })
+            addView(Button(context).apply {
+                text = "知道了"
+                setOnClickListener {
+                    getSharedPreferences("bar", Context.MODE_PRIVATE).edit().putBoolean("legend", true).apply()
+                    closeEditor()
+                }
+            })
+        }
+        val params = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(96)
+        }
+        editor = panel
+        windows.addView(panel, params)
     }
 
     private fun add(point: ClickPoint) {
@@ -317,9 +438,14 @@ class ClickerService : AccessibilityService() {
 
     // ---- action editor ----
 
+    private fun seconds(millis: Long) =
+        java.math.BigDecimal.valueOf(millis, 3).stripTrailingZeros().toPlainString()
+
+    private fun modeName() = if (sequence) "顺序执行：按 1→2→3 一圈一圈做" else "独立计时：每个动作按自己的间隔做"
+
     private fun secondsInput(millis: Long) = EditText(this).apply {
         inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-        setText(java.math.BigDecimal.valueOf(millis, 3).stripTrailingZeros().toPlainString())
+        setText(seconds(millis))
         setTextColor(Color.BLACK)
         setSelectAllOnFocus(true)
     }
@@ -329,12 +455,13 @@ class ClickerService : AccessibilityService() {
 
     private fun showEditor(index: Int) {
         if (running || index !in points.indices) return
+        closeAddMenu()
         closeEditor()
         val point = points[index]
+        var type = point.type
         val interval = secondsInput(point.intervalMs)
         val hold = secondsInput(point.holdMs)
         val before = secondsInput(point.holdBeforeMs)
-        val canHoldFirst = point.isSwipe && Build.VERSION.SDK_INT >= 26
         fun caption(value: String, size: Float = 14f) = TextView(this).apply {
             text = value
             textSize = size
@@ -344,6 +471,52 @@ class ClickerService : AccessibilityService() {
             text = label
             setOnClickListener { action() }
         }
+        val title = caption("", 16f)
+        val beforeCaption = caption("起点先按住多少秒")
+        val holdCaption = caption("")
+        val choices = LinearLayout(this)
+        fun refresh() {
+            title.text = "动作 ${index + 1}：${type.label}"
+            holdCaption.text = when (type) {
+                ActionType.TAP -> "按住多少秒"
+                ActionType.LONG_PRESS -> "长按多少秒"
+                ActionType.SWIPE -> "滑动用时（秒），越短甩得越快"
+                ActionType.DRAG -> "拖到终点用时（秒）"
+            }
+            val beforeVisibility = if (type == ActionType.DRAG) View.VISIBLE else View.GONE
+            beforeCaption.visibility = beforeVisibility
+            before.visibility = beforeVisibility
+            for (i in 0 until choices.childCount) {
+                val choice = choices.getChildAt(i)
+                choice.isSelected = choice.tag == type
+                choice.background = background(if (choice.isSelected) 0xFFB3261E.toInt() else 0xFF777777.toInt(), 8)
+            }
+        }
+        for (option in ActionType.available) {
+            val choice = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                tag = option
+                contentDescription = "改为${option.label}"
+                addView(ImageView(context).apply { setImageResource(option.icon) }, LinearLayout.LayoutParams(dp(24), dp(24)))
+                addView(TextView(context).apply {
+                    text = option.label
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                })
+                setOnClickListener {
+                    if (type == option) return@setOnClickListener
+                    type = option
+                    // Back to the saved times for the original type, the usual ones otherwise.
+                    val original = option == point.type
+                    hold.setText(seconds(if (original) point.holdMs else option.defaultHoldMs))
+                    before.setText(seconds(if (original) point.holdBeforeMs else option.defaultHoldBeforeMs))
+                    refresh()
+                }
+            }
+            choices.addView(choice, LinearLayout.LayoutParams(0, dp(56), 1f).apply { setMargins(dp(2), dp(8), dp(2), dp(8)) })
+        }
         val buttons = LinearLayout(this).apply {
             gravity = Gravity.END
             addView(button("删除") { closeEditor(); removePoint(index) })
@@ -351,19 +524,22 @@ class ClickerService : AccessibilityService() {
             addView(button("确定") {
                 val every = millisOf(interval)
                 val down = millisOf(hold)
-                val wait = if (canHoldFirst) millisOf(before) else point.holdBeforeMs
+                val wait = if (type == ActionType.DRAG) millisOf(before) else 0L
                 if (every == null || every !in MIN_INTERVAL_MS..MAX_INTERVAL_MS) {
                     toast("间隔请输入 0.1 到 86400 秒")
                 } else if (down == null || down !in MIN_HOLD_MS..MAX_HOLD_MS) {
-                    toast("按住或滑动时间请输入 0.01 到 60 秒")
-                } else if (wait == null || wait !in 0..MAX_HOLD_MS) {
-                    toast("起点按住时间请输入 0 到 60 秒")
+                    toast("按住或移动时间请输入 0.01 到 60 秒")
+                } else if (wait == null || (type == ActionType.DRAG && wait !in MIN_HOLD_MS..MAX_HOLD_MS)) {
+                    toast("起点按住时间请输入 0.01 到 60 秒")
                 } else {
-                    point.holdBeforeMs = wait
+                    val moved = type.moves != point.isSwipe
+                    changeType(point, type)
                     point.intervalMs = every
                     point.holdMs = down
+                    point.holdBeforeMs = wait
                     PointStore.save(this@ClickerService, points)
                     closeEditor()
+                    if (moved) rebuildMarker(index)
                 }
             })
         }
@@ -371,22 +547,22 @@ class ClickerService : AccessibilityService() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(8))
             background = background(0xFFF5F5F5.toInt(), 14)
-            addView(caption("动作 ${index + 1}：${if (point.isSwipe) "滑动" else "点击"}", 16f))
+            addView(title)
+            addView(choices)
             addView(caption(if (sequence) "做完后等多少秒再做下一个" else "每隔多少秒执行一次"))
             addView(interval)
-            if (canHoldFirst) {
-                addView(caption("起点先按住多少秒（0 = 直接滑）"))
-                addView(before)
-            }
-            addView(caption(if (point.isSwipe) "滑动用时（秒），越短甩得越快" else "按住多少秒（调大就是长按）"))
+            addView(beforeCaption)
+            addView(before)
+            addView(holdCaption)
             addView(hold)
             addView(buttons)
         }
+        refresh()
         // Focusable so the keyboard can open; kept near the top so it is not covered.
         val params = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT).apply {
             flags = flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(96)
+            y = dp(64)
         }
         editor = panel
         windows.addView(panel, params)
@@ -400,7 +576,7 @@ class ClickerService : AccessibilityService() {
     // ---- running ----
 
     private fun setRunningLook(active: Boolean) {
-        playButton?.text = if (active) "■" else "▶"
+        playButton?.setImageResource(if (active) R.drawable.ic_stop else R.drawable.ic_play)
         editButtons.forEach {
             it.isEnabled = !active
             it.alpha = if (active) 0.3f else 1f
@@ -418,9 +594,10 @@ class ClickerService : AccessibilityService() {
 
     private fun start() {
         val controls = bar ?: return
+        closeAddMenu()
         closeEditor()
         if (points.isEmpty()) {
-            toast("请先按 ＋ 添加点击，或按 ⇢ 添加滑动")
+            toast("请先按 ＋ 添加动作")
             return
         }
         val location = IntArray(2)

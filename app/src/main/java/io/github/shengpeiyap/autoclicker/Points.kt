@@ -1,6 +1,7 @@
 package io.github.shengpeiyap.autoclicker
 
 import android.content.Context
+import android.os.Build
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -20,10 +21,43 @@ data class ClickPoint(
     val isSwipe get() = endX != null && endY != null
 }
 
+/** What the user picks; stored only through the fields of [ClickPoint]. */
+enum class ActionType(val label: String, val icon: Int) {
+    TAP("单击", R.drawable.ic_tap),
+    LONG_PRESS("长按", R.drawable.ic_long_press),
+    SWIPE("滑动", R.drawable.ic_swipe),
+    DRAG("拖拽", R.drawable.ic_drag); // long press the start, then move
+
+    val moves get() = this == SWIPE || this == DRAG
+    val defaultHoldMs get() = when (this) {
+        TAP -> TAP_MS
+        LONG_PRESS -> LONG_PRESS_MS
+        SWIPE -> SWIPE_MS
+        DRAG -> DRAG_MOVE_MS
+    }
+    val defaultHoldBeforeMs get() = if (this == DRAG) DRAG_HOLD_MS else 0L
+
+    companion object {
+        /** Dragging needs a finger that stays down between two gestures: Android 8. */
+        val available get() = values().filter { it != DRAG || Build.VERSION.SDK_INT >= 26 }
+    }
+}
+
+val ClickPoint.type
+    get() = when {
+        isSwipe -> if (holdBeforeMs > 0) ActionType.DRAG else ActionType.SWIPE
+        holdMs >= LONG_PRESS_FROM_MS -> ActionType.LONG_PRESS
+        else -> ActionType.TAP
+    }
+
 const val MIN_INTERVAL_MS = 100L
 const val MAX_INTERVAL_MS = 24 * 60 * 60 * 1000L
 const val TAP_MS = 50L
 const val SWIPE_MS = 300L
+const val LONG_PRESS_MS = 1000L
+const val LONG_PRESS_FROM_MS = 500L // Android calls a press this long a long press
+const val DRAG_HOLD_MS = 800L
+const val DRAG_MOVE_MS = 500L
 const val MIN_HOLD_MS = 10L
 const val MAX_HOLD_MS = 60_000L // the longest gesture Android accepts
 

@@ -45,9 +45,10 @@ class MainActivity : Activity() {
             ClickerService.instance?.showControls()
             moveTaskToBack(true)
         }
+        text("控制条上的图标", 18f)
+        content.addView(legend(this, status.currentTextColor))
         text(
-            "控制条：▶ 开始 / ■ 停止，独 / 序 切换执行模式，＋ 添加点击，⇢ 添加滑动，－ 删除最后一个动作，✕ 关闭，≡ 拖动。\n\n" +
-                "把红色圆点拖到位置上（滑动从数字圆点滑向“终”圆点）；点一下圆点可以设置间隔和按住时间。设置会自动保存。\n\n独立计时：每个动作按自己的间隔重复。顺序执行：按 1→2→3 做完再从头开始，每个动作的秒数是做完后的等待时间。\n\n" +
+            "\n把红色圆点拖到位置上（滑动和拖拽从数字圆点移向“终”圆点）。点一下圆点可以改动作类型和时间，设置会自动保存。\n\n" +
                 "只能点屏幕上正在显示的画面，熄屏或旋转屏幕会停止。部分游戏禁止使用连点器，请自行确认规则。",
         )
         setContentView(ScrollView(this).apply {
