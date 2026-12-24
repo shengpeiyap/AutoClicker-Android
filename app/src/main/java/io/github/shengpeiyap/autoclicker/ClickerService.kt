@@ -33,18 +33,18 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
-/** Owns the floating controls and performs the taps. */
+/** Owns the floating controls and performs the taps and swipes. */
 class ClickerService : AccessibilityService() {
     companion object {
         var instance: ClickerService? = null
             private set
-        private const val TAP_MS = 50L
     }
 
     private val handler = Handler(Looper.getMainLooper())
     private val windows by lazy { getSystemService(WINDOW_SERVICE) as WindowManager }
     private val points = mutableListOf<ClickPoint>()
-    private val markers = mutableListOf<TextView>()
+    private val markers = mutableListOf<List<TextView>>() // start, and end for a swipe
+    private var lines: SwipeLines? = null
     private val editButtons = mutableListOf<View>()
     private var bar: LinearLayout? = null
     private var playButton: TextView? = null
@@ -52,6 +52,10 @@ class ClickerService : AccessibilityService() {
     private var running = false
     private var run = 0 // callbacks from an earlier run are ignored
     private var due = LongArray(0)
+    private var sequence = false
+    private var step = 0 // the next action in sequence mode
+    private var scheduled: Runnable? = null
+    private var releaseHold: (() -> Unit)? = null // set while a finger is held before dragging
 
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) = stop()
@@ -109,6 +113,8 @@ class ClickerService : AccessibilityService() {
         cornerRadius = dp(radius).toFloat()
     }
 
+    private fun modeSymbol() = if (sequence) "序" else "独"
+
     private fun barButton(symbol: String, description: String) = TextView(this).apply {
         text = symbol
         contentDescription = description
@@ -131,7 +137,7 @@ class ClickerService : AccessibilityService() {
             val screen = resources.displayMetrics
             // Clamped, so a position saved in another orientation stays reachable.
             x = saved.getInt("x", dp(8)).coerceIn(0, screen.widthPixels - dp(48))
-            y = saved.getInt("y", dp(160)).coerceIn(0, screen.heightPixels - dp(240))
+            y = saved.getInt("y", dp(160)).coerceIn(0, screen.heightPixels - dp(336))
         }
 
         val handle = barButton("≡", "拖动控制条")
@@ -140,27 +146,44 @@ class ClickerService : AccessibilityService() {
                 .putInt("x", params.x).putInt("y", params.y).apply()
         }, onTap = {})
         val play = barButton("▶", "开始或停止").apply { setOnClickListener { if (running) stop() else start() } }
+        sequence = PointStore.loadSequence(this)
+        val mode = barButton(modeSymbol(), "切换执行模式")
+        mode.setOnClickListener {
+            sequence = !sequence
+            PointStore.saveSequence(this, sequence)
+            mode.text = modeSymbol()
+            closeEditor()
+            toast(if (sequence) "顺序执行：按 1→2→3 一圈一圈做" else "独立计时：每个动作按自己的间隔做")
+        }
         val add = barButton("＋", "添加点击点").apply { setOnClickListener { addPoint() } }
-        val remove = barButton("－", "删除最后一个点").apply { setOnClickListener { removePoint(points.lastIndex) } }
+        val swipe = barButton("⇢", "添加滑动").apply { setOnClickListener { addSwipe() } }
+        val remove = barButton("－", "删除最后一个动作").apply { setOnClickListener { removePoint(points.lastIndex) } }
         val close = barButton("✕", "关闭控制条").apply { setOnClickListener { hideControls() } }
-        listOf(handle, play, add, remove, close).forEach(layout::addView)
+        listOf(handle, play, mode, add, swipe, remove, close).forEach(layout::addView)
 
         playButton = play
         editButtons.clear()
-        editButtons.addAll(listOf(add, remove, close))
+        editButtons.addAll(listOf(mode, add, swipe, remove, close))
         bar = layout
-        windows.addView(layout, params)
-
         points.clear()
         points.addAll(PointStore.load(this))
+        // Added first, so the arrows stay underneath the markers and the bar.
+        val drawing = SwipeLines(this, points)
+        lines = drawing
+        windows.addView(drawing, overlayParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+        ).apply { flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE })
+        windows.addView(layout, params)
         points.indices.forEach(::addMarker)
     }
 
     fun hideControls() {
         stop()
         closeEditor()
-        markers.forEach(windows::removeView)
+        markers.flatten().forEach(windows::removeView)
         markers.clear()
+        lines?.let(windows::removeView)
+        lines = null
         bar?.let(windows::removeView)
         bar = null
         playButton = null
@@ -169,7 +192,7 @@ class ClickerService : AccessibilityService() {
     @SuppressLint("ClickableViewAccessibility")
     private fun makeDraggable(
         handle: View, window: View, params: WindowManager.LayoutParams,
-        onDrop: () -> Unit, onTap: () -> Unit,
+        onDrop: () -> Unit, onTap: () -> Unit, onMove: () -> Unit = {},
     ) {
         val slop = ViewConfiguration.get(this).scaledTouchSlop
         var downX = 0f
@@ -194,6 +217,7 @@ class ClickerService : AccessibilityService() {
                         params.x = startX + dx.roundToInt()
                         params.y = startY + dy.roundToInt()
                         windows.updateViewLayout(window, params)
+                        onMove()
                     }
                 }
                 MotionEvent.ACTION_UP -> if (moved) window.post { onDrop() } else onTap()
@@ -209,36 +233,73 @@ class ClickerService : AccessibilityService() {
     }
 
     private fun addMarker(index: Int) {
+        val point = points[index]
+        val views = mutableListOf(makeMarker(index, point.x, point.y, isEnd = false))
+        val endX = point.endX
+        val endY = point.endY
+        if (endX != null && endY != null) views.add(makeMarker(index, endX, endY, isEnd = true))
+        markers.add(views)
+        lines?.invalidate()
+    }
+
+    private fun label(index: Int, isEnd: Boolean) = if (isEnd) "${index + 1}终" else "${index + 1}"
+
+    private fun makeMarker(index: Int, centerX: Int, centerY: Int, isEnd: Boolean): TextView {
         val size = dp(48)
         val marker = TextView(this).apply {
-            text = "${index + 1}"
-            contentDescription = "点击点 ${index + 1}"
+            text = label(index, isEnd)
+            contentDescription = "动作 ${label(index, isEnd)}"
             textSize = 16f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             background = background(0xB3B3261E.toInt(), 24).apply { setStroke(dp(2), Color.WHITE) }
         }
         val params = overlayParams(size, size).apply {
-            x = points[index].x - size / 2
-            y = points[index].y - size / 2
+            x = centerX - size / 2
+            y = centerY - size / 2
+        }
+        fun position() = markers.indexOfFirst { marker in it }
+        // Gestures may not start outside the screen, so positions are never negative.
+        fun moveTo(x: Int, y: Int) {
+            val at = position()
+            if (at < 0) return
+            if (isEnd) {
+                points[at].endX = x.coerceAtLeast(0)
+                points[at].endY = y.coerceAtLeast(0)
+            } else {
+                points[at].x = x.coerceAtLeast(0)
+                points[at].y = y.coerceAtLeast(0)
+            }
+            lines?.invalidate()
         }
         makeDraggable(marker, marker, params, onDrop = {
-            val position = markers.indexOf(marker)
-            if (position >= 0) {
-                val (x, y) = centerOf(marker)
-                points[position].x = x
-                points[position].y = y
-                PointStore.save(this, points)
-            }
-        }, onTap = { showEditor(markers.indexOf(marker)) })
-        markers.add(marker)
+            val (x, y) = centerOf(marker)
+            moveTo(x, y)
+            PointStore.save(this, points)
+        }, onTap = { showEditor(position()) }, onMove = { moveTo(params.x + size / 2, params.y + size / 2) })
         windows.addView(marker, params)
+        return marker
+    }
+
+    private fun newCenter(): Pair<Int, Int> {
+        val metrics = resources.displayMetrics
+        val offset = dp(56) * (points.size % 5)
+        return metrics.widthPixels / 2 to metrics.heightPixels / 3 + offset
     }
 
     private fun addPoint() {
-        val metrics = resources.displayMetrics
-        val offset = dp(56) * (points.size % 5)
-        points.add(ClickPoint(metrics.widthPixels / 2, metrics.heightPixels / 3 + offset))
+        val (x, y) = newCenter()
+        add(ClickPoint(x, y))
+    }
+
+    private fun addSwipe() {
+        val (x, y) = newCenter()
+        // Starts as an upward swipe, the most common one.
+        add(ClickPoint(x, y + dp(200), holdMs = SWIPE_MS, endX = x, endY = y))
+    }
+
+    private fun add(point: ClickPoint) {
+        points.add(point)
         addMarker(points.lastIndex)
         PointStore.save(this, points)
     }
@@ -246,20 +307,38 @@ class ClickerService : AccessibilityService() {
     private fun removePoint(index: Int) {
         if (index !in points.indices) return
         points.removeAt(index)
-        windows.removeView(markers.removeAt(index))
-        markers.forEachIndexed { number, marker -> marker.text = "${number + 1}" }
+        markers.removeAt(index).forEach(windows::removeView)
+        markers.forEachIndexed { number, views ->
+            views.forEachIndexed { end, marker -> marker.text = label(number, end == 1) }
+        }
+        lines?.invalidate()
         PointStore.save(this, points)
     }
 
-    // ---- interval editor ----
+    // ---- action editor ----
+
+    private fun secondsInput(millis: Long) = EditText(this).apply {
+        inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+        setText(java.math.BigDecimal.valueOf(millis, 3).stripTrailingZeros().toPlainString())
+        setTextColor(Color.BLACK)
+        setSelectAllOnFocus(true)
+    }
+
+    private fun millisOf(input: EditText) =
+        input.text.toString().toDoubleOrNull()?.let { (it * 1000).roundToLong() }
 
     private fun showEditor(index: Int) {
         if (running || index !in points.indices) return
         closeEditor()
-        val input = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-            setText(java.math.BigDecimal.valueOf(points[index].intervalMs, 3).stripTrailingZeros().toPlainString())
-            selectAll()
+        val point = points[index]
+        val interval = secondsInput(point.intervalMs)
+        val hold = secondsInput(point.holdMs)
+        val before = secondsInput(point.holdBeforeMs)
+        val canHoldFirst = point.isSwipe && Build.VERSION.SDK_INT >= 26
+        fun caption(value: String, size: Float = 14f) = TextView(this).apply {
+            text = value
+            textSize = size
+            setTextColor(Color.BLACK)
         }
         fun button(label: String, action: () -> Unit) = Button(this).apply {
             text = label
@@ -267,15 +346,22 @@ class ClickerService : AccessibilityService() {
         }
         val buttons = LinearLayout(this).apply {
             gravity = Gravity.END
-            addView(button("删除此点") { closeEditor(); removePoint(index) })
+            addView(button("删除") { closeEditor(); removePoint(index) })
             addView(button("取消") { closeEditor() })
             addView(button("确定") {
-                val seconds = input.text.toString().toDoubleOrNull()
-                val millis = seconds?.let { (it * 1000).roundToLong() }
-                if (millis == null || millis !in MIN_INTERVAL_MS..MAX_INTERVAL_MS) {
+                val every = millisOf(interval)
+                val down = millisOf(hold)
+                val wait = if (canHoldFirst) millisOf(before) else point.holdBeforeMs
+                if (every == null || every !in MIN_INTERVAL_MS..MAX_INTERVAL_MS) {
                     toast("间隔请输入 0.1 到 86400 秒")
+                } else if (down == null || down !in MIN_HOLD_MS..MAX_HOLD_MS) {
+                    toast("按住或滑动时间请输入 0.01 到 60 秒")
+                } else if (wait == null || wait !in 0..MAX_HOLD_MS) {
+                    toast("起点按住时间请输入 0 到 60 秒")
                 } else {
-                    points[index].intervalMs = millis
+                    point.holdBeforeMs = wait
+                    point.intervalMs = every
+                    point.holdMs = down
                     PointStore.save(this@ClickerService, points)
                     closeEditor()
                 }
@@ -285,13 +371,15 @@ class ClickerService : AccessibilityService() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(8))
             background = background(0xFFF5F5F5.toInt(), 14)
-            addView(TextView(context).apply {
-                text = "点 ${index + 1}：每隔多少秒点一次？"
-                textSize = 16f
-                setTextColor(Color.BLACK)
-            })
-            input.setTextColor(Color.BLACK)
-            addView(input)
+            addView(caption("动作 ${index + 1}：${if (point.isSwipe) "滑动" else "点击"}", 16f))
+            addView(caption(if (sequence) "做完后等多少秒再做下一个" else "每隔多少秒执行一次"))
+            addView(interval)
+            if (canHoldFirst) {
+                addView(caption("起点先按住多少秒（0 = 直接滑）"))
+                addView(before)
+            }
+            addView(caption(if (point.isSwipe) "滑动用时（秒），越短甩得越快" else "按住多少秒（调大就是长按）"))
+            addView(hold)
             addView(buttons)
         }
         // Focusable so the keyboard can open; kept near the top so it is not covered.
@@ -309,7 +397,7 @@ class ClickerService : AccessibilityService() {
         editor = null
     }
 
-    // ---- clicking ----
+    // ---- running ----
 
     private fun setRunningLook(active: Boolean) {
         playButton?.text = if (active) "■" else "▶"
@@ -317,13 +405,14 @@ class ClickerService : AccessibilityService() {
             it.isEnabled = !active
             it.alpha = if (active) 0.3f else 1f
         }
-        markers.forEach {
+        markers.flatten().forEach {
             val params = it.layoutParams as WindowManager.LayoutParams
             val through = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             params.flags = if (active) params.flags or through else params.flags and through.inv()
             it.alpha = if (active) 0.4f else 1f
             windows.updateViewLayout(it, params)
         }
+        lines?.alpha = if (active) 0.4f else 1f
         bar?.keepScreenOn = active
     }
 
@@ -331,20 +420,23 @@ class ClickerService : AccessibilityService() {
         val controls = bar ?: return
         closeEditor()
         if (points.isEmpty()) {
-            toast("请先按 ＋ 添加点击点")
+            toast("请先按 ＋ 添加点击，或按 ⇢ 添加滑动")
             return
         }
         val location = IntArray(2)
         controls.getLocationOnScreen(location)
         val area = Rect(location[0], location[1], location[0] + controls.width, location[1] + controls.height)
-        val covered = points.indexOfFirst { area.contains(it.x, it.y) }
+        val covered = points.indexOfFirst {
+            area.contains(it.x, it.y) || (it.isSwipe && area.contains(it.endX!!, it.endY!!))
+        }
         if (covered >= 0) {
-            toast("控制条挡住了点 ${covered + 1}，请先移开")
+            toast("控制条挡住了动作 ${covered + 1}，请先移开")
             return
         }
         running = true
         run++
         due = LongArray(points.size) { SystemClock.uptimeMillis() }
+        step = 0
         setRunningLook(true)
         // Give the windows a moment to become click-through.
         scheduleNext(run, 200)
@@ -354,37 +446,79 @@ class ClickerService : AccessibilityService() {
         if (!running) return
         running = false
         run++
-        handler.removeCallbacksAndMessages(null)
+        scheduled?.let(handler::removeCallbacks)
+        releaseHold?.invoke()
         setRunningLook(false)
     }
 
     private fun scheduleNext(current: Int, minimumDelay: Long = 0) {
         if (current != run) return
-        val index = due.indices.minByOrNull { due[it] } ?: return
+        val index = if (sequence) step else due.indices.minByOrNull { due[it] } ?: return
         val delay = maxOf(due[index] - SystemClock.uptimeMillis(), minimumDelay)
-        handler.postDelayed({ tap(current, index) }, delay)
+        val next = Runnable { perform(current, index) }
+        scheduled = next
+        handler.postDelayed(next, delay)
     }
 
     /** Only one gesture can run at a time, so the next is scheduled when this one ends. */
-    private fun tap(current: Int, index: Int) {
+    private fun perform(current: Int, index: Int) {
         if (current != run) return
         val point = points[index]
-        val path = Path().apply { moveTo(point.x.toFloat(), point.y.toFloat()) }
-        val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0, TAP_MS))
-            .build()
+        val start = Path().apply { moveTo(point.x.toFloat(), point.y.toFloat()) }
+        val path = Path(start).apply {
+            if (point.isSwipe) lineTo(point.endX!!.toFloat(), point.endY!!.toFloat())
+        }
         fun finished() {
             if (current != run) return
-            due[index] = SystemClock.uptimeMillis() + point.intervalMs
+            // In sequence mode the wait after this action delays the next one instead.
+            if (sequence) step = (index + 1) % points.size
+            due[if (sequence) step else index] = SystemClock.uptimeMillis() + point.intervalMs
             scheduleNext(current)
         }
-        val accepted = dispatchGesture(gesture, object : GestureResultCallback() {
-            override fun onCompleted(description: GestureDescription?) = finished()
-            override fun onCancelled(description: GestureDescription?) = finished()
-        }, handler)
-        if (!accepted) {
+        fun failed() {
             stop()
-            toast("点 ${index + 1} 无法点击（可能超出屏幕），已停止")
+            toast("动作 ${index + 1} 无法执行（可能超出屏幕），已停止")
+        }
+        if (Build.VERSION.SDK_INT >= 26 && point.isSwipe && point.holdBeforeMs > 0) {
+            // Touch down, wait, then drag with the same finger. The wait is timed here
+            // because Android reports a motionless unfinished stroke as done at once.
+            val down = GestureDescription.StrokeDescription(start, 0, 1, true)
+            fun lift() {
+                send(down.continueStroke(start, 0, 1, false), onCancelled = {}) {}
+            }
+            val accepted = send(down, onCancelled = ::finished) {
+                if (current != run) {
+                    lift() // stopped meanwhile
+                } else {
+                    val drag = Runnable {
+                        releaseHold = null
+                        val stroke = down.continueStroke(path, 0, point.holdMs, false)
+                        if (!send(stroke, ::finished, ::finished)) failed()
+                    }
+                    releaseHold = {
+                        releaseHold = null
+                        handler.removeCallbacks(drag)
+                        lift()
+                    }
+                    handler.postDelayed(drag, point.holdBeforeMs)
+                }
+            }
+            if (!accepted) failed()
+        } else if (!send(GestureDescription.StrokeDescription(path, 0, point.holdMs), ::finished, ::finished)) {
+            failed()
         }
     }
+
+    private fun send(
+        stroke: GestureDescription.StrokeDescription,
+        onCancelled: () -> Unit,
+        onCompleted: () -> Unit,
+    ) = dispatchGesture(
+        GestureDescription.Builder().addStroke(stroke).build(),
+        object : GestureResultCallback() {
+            override fun onCompleted(description: GestureDescription?) = onCompleted()
+            override fun onCancelled(description: GestureDescription?) = onCancelled()
+        },
+        handler,
+    )
 }
