@@ -14,7 +14,7 @@ private val LEGEND = listOf(
     R.drawable.ic_record to "录制：你的操作会变成圆点，再按一下结束",
     R.drawable.ic_timer to "独立计时：每个动作按自己的间隔做",
     R.drawable.ic_sequence to "顺序执行：按 1→2→3 一圈一圈做",
-    R.drawable.ic_add to "添加动作：单击、长按、滑动、拖拽、缩小、放大",
+    R.drawable.ic_add to "添加动作：单击、长按、滑动、拖拽、画线、缩放",
     R.drawable.ic_delete to "删除最后一个动作",
     R.drawable.ic_close to "关闭控制条",
 )

@@ -50,7 +50,17 @@ class SwipeLines(context: Context, private val points: List<ClickPoint>) : View(
                 val outer = if (point.zoom < 0) from else to
                 canvas.drawCircle(outer.x - origin[0], outer.y - origin[1], 8 * density, paint)
             } else if (point.isSwipe) {
-                arrow(canvas, point.x.toFloat(), point.y.toFloat(), point.endX!!.toFloat(), point.endY!!.toFloat())
+                val route = point.route
+                for (i in 0 until route.size - 2) {
+                    canvas.drawLine(
+                        (route[i].x - origin[0]).toFloat(), (route[i].y - origin[1]).toFloat(),
+                        (route[i + 1].x - origin[0]).toFloat(), (route[i + 1].y - origin[1]).toFloat(), paint,
+                    )
+                }
+                // The arrow sits on the last stretch.
+                val from = route[route.size - 2]
+                val to = route.last()
+                arrow(canvas, from.x.toFloat(), from.y.toFloat(), to.x.toFloat(), to.y.toFloat())
             }
         }
     }

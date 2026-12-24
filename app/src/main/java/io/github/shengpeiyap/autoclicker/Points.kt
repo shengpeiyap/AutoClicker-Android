@@ -1,6 +1,7 @@
 package io.github.shengpeiyap.autoclicker
 
 import android.content.Context
+import android.graphics.Point
 import android.graphics.PointF
 import android.os.Build
 import org.json.JSONArray
@@ -8,7 +9,7 @@ import org.json.JSONObject
 
 /**
  * One repeated action, in screen pixels: a tap or long press at (x, y),
- * a swipe from there to (endX, endY), or a pinch centred on (x, y) with one
+ * a swipe from there to (endX, endY) (along [path] when drawn), or a pinch centred on (x, y) with one
  * finger at (endX, endY) and the other mirrored across the centre.
  */
 data class ClickPoint(
@@ -20,10 +21,27 @@ data class ClickPoint(
     var endY: Int? = null,
     var holdBeforeMs: Long = 0, // swipes only: press the start this long, then drag
     var zoom: Int = 0, // pinches only: -1 fingers move together, 1 apart
+    var path: List<Point>? = null, // drawn movements only: from (x, y) to (endX, endY)
 ) {
     val hasEnd get() = endX != null && endY != null
     val isPinch get() = hasEnd && zoom != 0
     val isSwipe get() = hasEnd && zoom == 0
+    val isDrawn get() = isSwipe && path != null
+
+    /** Every point the finger of a swipe passes. */
+    val route get() = path ?: listOf(Point(x, y), Point(endX!!, endY!!))
+
+    /** Moves a drawn action as a whole, keeping it on the screen's positive side. */
+    fun shift(dx: Int, dy: Int) {
+        val route = path ?: return
+        val moveX = maxOf(dx, -route.minOf { it.x })
+        val moveY = maxOf(dy, -route.minOf { it.y })
+        path = route.map { Point(it.x + moveX, it.y + moveY) }
+        x += moveX
+        y += moveY
+        endX = endX!! + moveX
+        endY = endY!! + moveY
+    }
 
     /** Where each of the two fingers of a pinch starts and finishes. */
     fun pinchFingers(): List<Pair<PointF, PointF>> {
@@ -46,10 +64,11 @@ enum class ActionType(val label: String, val icon: Int) {
     LONG_PRESS("长按", R.drawable.ic_long_press),
     SWIPE("滑动", R.drawable.ic_swipe),
     DRAG("拖拽", R.drawable.ic_drag), // long press the start, then move
+    DRAW("画线", R.drawable.ic_draw), // follow a hand-drawn line
     ZOOM_OUT("缩小", R.drawable.ic_zoom_out),
     ZOOM_IN("放大", R.drawable.ic_zoom_in);
 
-    val moves get() = this == SWIPE || this == DRAG
+    val moves get() = this == SWIPE || this == DRAG || this == DRAW
     val zoom get() = when (this) {
         ZOOM_OUT -> -1
         ZOOM_IN -> 1
@@ -58,7 +77,7 @@ enum class ActionType(val label: String, val icon: Int) {
     val defaultHoldMs get() = when (this) {
         TAP -> TAP_MS
         LONG_PRESS -> LONG_PRESS_MS
-        SWIPE -> SWIPE_MS
+        SWIPE, DRAW -> SWIPE_MS
         DRAG -> DRAG_MOVE_MS
         ZOOM_OUT, ZOOM_IN -> PINCH_MS
     }
@@ -73,6 +92,7 @@ enum class ActionType(val label: String, val icon: Int) {
 val ClickPoint.type
     get() = when {
         isPinch -> if (zoom < 0) ActionType.ZOOM_OUT else ActionType.ZOOM_IN
+        isDrawn -> ActionType.DRAW
         isSwipe -> if (holdBeforeMs > 0) ActionType.DRAG else ActionType.SWIPE
         holdMs >= LONG_PRESS_FROM_MS -> ActionType.LONG_PRESS
         else -> ActionType.TAP
@@ -115,6 +135,9 @@ object PointStore {
                 if (hasEnd) item.getInt("endY") else null,
                 item.optLong("before", 0).coerceIn(0, MAX_HOLD_MS),
                 item.optInt("zoom", 0).coerceIn(-1, 1),
+                item.optJSONArray("path")?.let { flat ->
+                    List(flat.length() / 2) { i -> Point(flat.getInt(2 * i), flat.getInt(2 * i + 1)) }
+                }?.takeIf { it.size >= 2 && hasEnd },
             )
         }
     } catch (error: org.json.JSONException) {
@@ -129,6 +152,11 @@ object PointStore {
             if (it.hasEnd) {
                 item.put("endX", it.endX).put("endY", it.endY)
                     .put("before", it.holdBeforeMs).put("zoom", it.zoom)
+            }
+            it.path?.let { route ->
+                val flat = JSONArray()
+                route.forEach { point -> flat.put(point.x).put(point.y) }
+                item.put("path", flat)
             }
             array.put(item)
         }

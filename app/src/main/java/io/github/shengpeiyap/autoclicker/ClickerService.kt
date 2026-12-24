@@ -71,6 +71,7 @@ class ClickerService : AccessibilityService() {
     private var modeButton: ImageView? = null
     private var recorded = 0 // actions added by this recording
     private var forwarding = true // false: only write the touches down, the app does not get them
+    private var drawingOne = false // recording a single hand-drawn action
     private var recordedEndAt = 0L // when the app last finished receiving a recorded action
     private var recordingLabel: TextView? = null
     private var busy = false // an action is being replayed; touches then are not the user's
@@ -323,7 +324,12 @@ class ClickerService : AccessibilityService() {
         fun moveTo(x: Int, y: Int) {
             val at = position()
             if (at < 0) return
-            if (isEnd) {
+            if (points[at].isDrawn) {
+                val old = if (isEnd) points[at].endX!! to points[at].endY!! else points[at].x to points[at].y
+                points[at].shift(x - old.first, y - old.second)
+                placeMarker(at, 0, points[at].x, points[at].y)
+                placeMarker(at, 1, points[at].endX!!, points[at].endY!!)
+            } else if (isEnd) {
                 points[at].endX = x.coerceAtLeast(0)
                 points[at].endY = y.coerceAtLeast(0)
             } else {
@@ -349,10 +355,14 @@ class ClickerService : AccessibilityService() {
         val point = points[index]
         point.endX = (point.endX!! + dx).coerceAtLeast(0)
         point.endY = (point.endY!! + dy).coerceAtLeast(0)
-        val marker = markers[index].getOrNull(1) ?: return
+        placeMarker(index, 1, point.endX!!, point.endY!!)
+    }
+
+    private fun placeMarker(index: Int, which: Int, centerX: Int, centerY: Int) {
+        val marker = markers[index].getOrNull(which) ?: return
         val params = marker.layoutParams as WindowManager.LayoutParams
-        params.x = point.endX!! - dp(24)
-        params.y = point.endY!! - dp(24)
+        params.x = centerX - dp(24)
+        params.y = centerY - dp(24)
         windows.updateViewLayout(marker, params)
     }
 
@@ -379,9 +389,16 @@ class ClickerService : AccessibilityService() {
             point.endY = null
         }
         point.zoom = type.zoom
+        if (type != ActionType.DRAW) point.path = null
     }
 
     private fun addAction(type: ActionType) {
+        if (type == ActionType.DRAW) {
+            drawingOne = true
+            forwarding = false
+            beginRecording()
+            return
+        }
         val (x, y) = newCenter()
         val point = ClickPoint(x, if (type.moves) y + dp(200) else y)
         changeType(point, type)
@@ -537,9 +554,12 @@ class ClickerService : AccessibilityService() {
                 ActionType.LONG_PRESS -> "长按多少秒"
                 ActionType.SWIPE -> "滑动用时（秒），越短甩得越快"
                 ActionType.DRAG -> "拖到终点用时（秒）"
+                ActionType.DRAW -> "沿线移动用时（秒）"
                 ActionType.ZOOM_OUT, ActionType.ZOOM_IN -> "两指移动用时（秒）"
             }
-            val beforeVisibility = if (type == ActionType.DRAG) View.VISIBLE else View.GONE
+            val canHoldFirst = type == ActionType.DRAG || (type == ActionType.DRAW && Build.VERSION.SDK_INT >= 26)
+            val beforeVisibility = if (canHoldFirst) View.VISIBLE else View.GONE
+            beforeCaption.text = if (type == ActionType.DRAW) "起点先按住多少秒（0 = 直接画）" else "起点先按住多少秒"
             beforeCaption.visibility = beforeVisibility
             before.visibility = beforeVisibility
             for (choice in choiceViews) {
@@ -547,7 +567,8 @@ class ClickerService : AccessibilityService() {
                 choice.background = background(if (choice.isSelected) 0xFFB3261E.toInt() else 0xFF777777.toInt(), 8)
             }
         }
-        for (option in ActionType.available) {
+        // A line has to be drawn, so nothing can be turned into one.
+        for (option in ActionType.available.filter { it != ActionType.DRAW || point.isDrawn }) {
             val choice = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 gravity = Gravity.CENTER
@@ -570,7 +591,8 @@ class ClickerService : AccessibilityService() {
                     refresh()
                 }
             }
-            if (choiceViews.size % 3 == 0) choices.addView(LinearLayout(this))
+            // Four to a row; weightSum keeps a shorter last row the same size.
+            if (choiceViews.size % 4 == 0) choices.addView(LinearLayout(this).apply { weightSum = 4f })
             (choices.getChildAt(choices.childCount - 1) as LinearLayout).addView(
                 choice,
                 LinearLayout.LayoutParams(0, dp(48), 1f).apply { setMargins(dp(2), dp(4), dp(2), dp(4)) },
@@ -584,12 +606,12 @@ class ClickerService : AccessibilityService() {
             addView(button("确定") {
                 val every = millisOf(interval)
                 val down = millisOf(hold)
-                val wait = if (type == ActionType.DRAG) millisOf(before) else 0L
+                val wait = if (before.visibility == View.VISIBLE) millisOf(before) else 0L
                 if (every == null || every !in MIN_INTERVAL_MS..MAX_INTERVAL_MS) {
                     toast("间隔请输入 0.1 到 86400 秒")
                 } else if (down == null || down !in MIN_HOLD_MS..MAX_HOLD_MS) {
                     toast("按住或移动时间请输入 0.01 到 60 秒")
-                } else if (wait == null || (type == ActionType.DRAG && wait !in MIN_HOLD_MS..MAX_HOLD_MS)) {
+                } else if (wait == null || wait !in (if (type == ActionType.DRAG) MIN_HOLD_MS else 0L)..MAX_HOLD_MS) {
                     toast("起点按住时间请输入 0.01 到 60 秒")
                 } else {
                     changeType(point, type)
@@ -698,7 +720,7 @@ class ClickerService : AccessibilityService() {
     private fun beginRecording() {
         val controls = bar ?: return
         val barLayout = barParams ?: return
-        val classifier = TouchClassifier(ViewConfiguration.get(this).scaledTouchSlop)
+        val classifier = TouchClassifier(ViewConfiguration.get(this).scaledTouchSlop, keepLine = drawingOne)
         val label = TextView(this).apply {
             textSize = 14f
             setPadding(dp(16), dp(8), dp(16), dp(8))
@@ -734,7 +756,7 @@ class ClickerService : AccessibilityService() {
         windows.removeView(controls)
         windows.addView(controls, barLayout)
         setRecordingLook(true)
-        toast("开始录制，做完按红色方块结束")
+        toast(if (drawingOne) "画一笔；想先长按就在起点停一下再画" else "开始录制，做完按红色方块结束")
     }
 
     /** Red frame: touch away. Yellow: wait, the last action is still being performed. */
@@ -744,6 +766,7 @@ class ClickerService : AccessibilityService() {
         layer.background = GradientDrawable().apply { setStroke(dp(if (busy) 6 else 3), color) }
         recordingLabel?.apply {
             text = when {
+                drawingOne -> "画线：画一笔"
                 busy -> "执行中…请稍等"
                 forwarding -> "录制中：可以操作"
                 else -> "只记录：应用不会有反应"
@@ -774,6 +797,10 @@ class ClickerService : AccessibilityService() {
     }
 
     private fun record(touch: Recorded, layer: View) {
+        if (drawingOne && !touch.point.isDrawn) {
+            toast("请按住并划出一条线")
+            return
+        }
         // The pause since the app had the previous action is how long to wait after it. Without
         // forwarding the app never reacted meanwhile, so leave it some time when playing.
         if (recorded > 0) {
@@ -789,6 +816,8 @@ class ClickerService : AccessibilityService() {
             recordedEndAt = touch.upAt
             addMarker(points.lastIndex)
             markers.last().forEach(::letTouchesThrough)
+            // Posted: the layer should not go away while it is handling this touch.
+            if (drawingOne) handler.post(::stopRecording)
         }
     }
 
@@ -827,6 +856,10 @@ class ClickerService : AccessibilityService() {
         points.indices.forEach(::addMarker)
         lines?.visibility = View.VISIBLE
         setRecordingLook(false)
+        if (drawingOne) {
+            drawingOne = false
+            return
+        }
         if (recorded == 0) {
             toast("没有录到操作")
             return
@@ -887,7 +920,8 @@ class ClickerService : AccessibilityService() {
                     area.contains(from.x.toInt(), from.y.toInt()) || area.contains(to.x.toInt(), to.y.toInt())
                 }
             } else {
-                area.contains(point.x, point.y) || (point.isSwipe && area.contains(point.endX!!, point.endY!!))
+                area.contains(point.x, point.y) ||
+                    (point.isSwipe && point.route.any { area.contains(it.x, it.y) })
             }
         }
         if (covered >= 0) {
@@ -942,7 +976,7 @@ class ClickerService : AccessibilityService() {
     private fun gesture(point: ClickPoint, current: Int, finished: () -> Unit, failed: () -> Unit) {
         val start = Path().apply { moveTo(point.x.toFloat(), point.y.toFloat()) }
         val path = Path(start).apply {
-            if (point.isSwipe) lineTo(point.endX!!.toFloat(), point.endY!!.toFloat())
+            if (point.isSwipe) point.route.drop(1).forEach { lineTo(it.x.toFloat(), it.y.toFloat()) }
         }
         if (point.isPinch) {
             val gesture = GestureDescription.Builder()
