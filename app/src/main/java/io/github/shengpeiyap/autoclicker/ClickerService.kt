@@ -60,9 +60,17 @@ class ClickerService : AccessibilityService() {
     private var step = 0 // the next action in sequence mode
     private var scheduled: Runnable? = null
     private var releaseHold: (() -> Unit)? = null // set while a finger is held before dragging
+    private var recorder: View? = null // the touch-catching layer, while recording
+    private var recordButton: ImageView? = null
+    private var modeButton: ImageView? = null
+    private var recorded = 0 // actions added by this recording
+    private var forwardedAt = 0L // when the last recorded action finished replaying
 
     private val screenOff = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) = stop()
+        override fun onReceive(context: Context, intent: Intent) {
+            stop()
+            stopRecording()
+        }
     }
 
     override fun onServiceConnected() {
@@ -79,7 +87,10 @@ class ClickerService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
 
-    override fun onInterrupt() = stop()
+    override fun onInterrupt() {
+        stop()
+        stopRecording()
+    }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         // Positions are pixels of one orientation, so never keep tapping after a rotation.
@@ -87,6 +98,7 @@ class ClickerService : AccessibilityService() {
             stop()
             toast("屏幕方向改变，已停止")
         }
+        stopRecording()
     }
 
     // ---- floating controls ----
@@ -144,7 +156,7 @@ class ClickerService : AccessibilityService() {
             val screen = resources.displayMetrics
             // Clamped, so a position saved in another orientation stays reachable.
             x = saved.getInt("x", dp(8)).coerceIn(0, screen.widthPixels - dp(48))
-            y = saved.getInt("y", dp(160)).coerceIn(0, screen.heightPixels - dp(288))
+            y = saved.getInt("y", dp(160)).coerceIn(0, screen.heightPixels - dp(336))
         }
 
         val handle = barButton(R.drawable.ic_move, "拖动控制条")
@@ -155,6 +167,7 @@ class ClickerService : AccessibilityService() {
         val play = barButton(R.drawable.ic_play, "开始或停止").apply {
             setOnClickListener { if (running) stop() else start() }
         }
+        val record = barButton(R.drawable.ic_record, "录制").apply { setOnClickListener { toggleRecording() } }
         sequence = PointStore.loadSequence(this)
         val mode = barButton(modeIcon(), modeName())
         mode.setOnClickListener {
@@ -175,12 +188,14 @@ class ClickerService : AccessibilityService() {
             }
         }
         val close = barButton(R.drawable.ic_close, "关闭控制条").apply { setOnClickListener { hideControls() } }
-        listOf(handle, play, mode, add, remove, close).forEach(layout::addView)
+        listOf(handle, play, record, mode, add, remove, close).forEach(layout::addView)
 
         playButton = play
+        recordButton = record
+        modeButton = mode
         barParams = params
         editButtons.clear()
-        editButtons.addAll(listOf(mode, add, remove, close))
+        editButtons.addAll(listOf(record, mode, add, remove, close))
         bar = layout
         points.clear()
         points.addAll(PointStore.load(this))
@@ -197,6 +212,7 @@ class ClickerService : AccessibilityService() {
 
     fun hideControls() {
         stop()
+        stopRecording()
         closeAddMenu()
         closeEditor()
         markers.flatten().forEach(windows::removeView)
@@ -401,7 +417,7 @@ class ClickerService : AccessibilityService() {
         val params = overlayParams(dp(120), WindowManager.LayoutParams.WRAP_CONTENT).apply {
             // Beside the add button, on whichever side has room.
             x = if (anchor.x < screen.widthPixels / 2) anchor.x + dp(56) else anchor.x - dp(128)
-            y = (anchor.y + dp(144)).coerceIn(0, maxOf(0, screen.heightPixels - height))
+            y = (anchor.y + dp(192)).coerceIn(0, maxOf(0, screen.heightPixels - height))
         }
         addMenu = menu
         windows.addView(menu, params)
@@ -607,6 +623,152 @@ class ClickerService : AccessibilityService() {
         editor = null
     }
 
+    // ---- recording ----
+
+    private fun toggleRecording() {
+        if (recorder != null) {
+            stopRecording()
+            return
+        }
+        if (running) return
+        closeAddMenu()
+        closeEditor()
+        if (points.isEmpty()) beginRecording() else askBeforeRecording()
+    }
+
+    private fun askBeforeRecording() {
+        fun button(label: String, action: () -> Unit) = Button(this).apply {
+            text = label
+            setOnClickListener { action() }
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(8))
+            background = background(0xFFF5F5F5.toInt(), 14)
+            addView(TextView(context).apply {
+                text = "已经有 ${points.size} 个动作，新录的怎么放？"
+                textSize = 16f
+                setTextColor(Color.BLACK)
+            })
+            addView(button("清空后录制") {
+                closeEditor()
+                while (points.isNotEmpty()) removePoint(points.lastIndex)
+                beginRecording()
+            })
+            addView(button("接在后面") { closeEditor(); beginRecording() })
+            addView(button("取消") { closeEditor() })
+        }
+        val params = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(96)
+        }
+        editor = panel
+        windows.addView(panel, params)
+    }
+
+    /**
+     * Android does not let an app watch touches meant for others, so a see-through layer takes
+     * them, and each one is replayed to the app below as soon as the finger lifts.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun beginRecording() {
+        val controls = bar ?: return
+        val barLayout = barParams ?: return
+        val classifier = TouchClassifier(ViewConfiguration.get(this).scaledTouchSlop)
+        val layer = View(this).apply {
+            background = GradientDrawable().apply { setStroke(dp(3), Color.RED) }
+        }
+        layer.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) toast("暂时不能录制双指操作")
+            classifier.onTouch(event)?.let { record(it, layer) }
+            true
+        }
+        recorder = layer
+        recorded = 0
+        // The markers would be in the way; they come back when recording ends.
+        markers.flatten().forEach { it.visibility = View.GONE }
+        lines?.visibility = View.GONE
+        windows.addView(layer, overlayParams(
+            WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
+        ))
+        // Put the bar back on top of the layer, so it can still end the recording.
+        windows.removeView(controls)
+        windows.addView(controls, barLayout)
+        setRecordingLook(true)
+        toast("开始录制，做完按红色方块结束")
+    }
+
+    private fun setRecordingLook(active: Boolean) {
+        recordButton?.apply {
+            setImageResource(if (active) R.drawable.ic_stop else R.drawable.ic_record)
+            if (active) setColorFilter(Color.RED) else clearColorFilter()
+            contentDescription = if (active) "结束录制" else "录制"
+        }
+        // Everything but the record button itself and the close button.
+        (editButtons.filter { it !== recordButton && it !== editButtons.last() } + playButton).forEach {
+            it?.isEnabled = !active
+            it?.alpha = if (active) 0.3f else 1f
+        }
+        bar?.keepScreenOn = active
+    }
+
+    private fun record(touch: Recorded, layer: View) {
+        // The pause since the last replay ended is how long to wait after that action.
+        if (recorded > 0) {
+            points.last().intervalMs = (touch.downAt - forwardedAt).coerceIn(MIN_INTERVAL_MS, MAX_INTERVAL_MS)
+        }
+        points.add(touch.point)
+        recorded++
+        PointStore.save(this, points)
+        forward(touch.point, layer)
+    }
+
+    /** Replays one recorded action to the app underneath, letting touches through meanwhile. */
+    private fun forward(point: ClickPoint, layer: View) {
+        fun setTouchable(touchable: Boolean) {
+            if (recorder !== layer) return
+            val params = layer.layoutParams as WindowManager.LayoutParams
+            val through = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            params.flags = if (touchable) params.flags and through.inv() else params.flags or through
+            windows.updateViewLayout(layer, params)
+        }
+        fun ready() {
+            forwardedAt = SystemClock.uptimeMillis()
+            setTouchable(true)
+        }
+        setTouchable(false)
+        // Give the layer a moment to become click-through.
+        handler.postDelayed({
+            if (recorder === layer) {
+                gesture(point, run, ::ready) {
+                    ready()
+                    toast("这一步没能传给下面的应用")
+                }
+            }
+        }, 100)
+    }
+
+    private fun stopRecording() {
+        val layer = recorder ?: return
+        recorder = null
+        windows.removeView(layer)
+        markers.flatten().forEach(windows::removeView)
+        markers.clear()
+        points.indices.forEach(::addMarker)
+        lines?.visibility = View.VISIBLE
+        setRecordingLook(false)
+        if (recorded == 0) {
+            toast("没有录到操作")
+            return
+        }
+        // A recording is played back in the order it was made.
+        sequence = true
+        PointStore.saveSequence(this, sequence)
+        modeButton?.setImageResource(modeIcon())
+        modeButton?.contentDescription = modeName()
+        toast("录好了 $recorded 步，按 ▶ 按顺序播放")
+    }
+
     // ---- running ----
 
     private fun setRunningLook(active: Boolean) {
@@ -693,10 +855,6 @@ class ClickerService : AccessibilityService() {
     private fun perform(current: Int, index: Int) {
         if (current != run) return
         val point = points[index]
-        val start = Path().apply { moveTo(point.x.toFloat(), point.y.toFloat()) }
-        val path = Path(start).apply {
-            if (point.isSwipe) lineTo(point.endX!!.toFloat(), point.endY!!.toFloat())
-        }
         fun finished() {
             if (current != run) return
             // In sequence mode the wait after this action delays the next one instead.
@@ -704,9 +862,17 @@ class ClickerService : AccessibilityService() {
             due[if (sequence) step else index] = SystemClock.uptimeMillis() + point.intervalMs
             scheduleNext(current)
         }
-        fun failed() {
+        gesture(point, current, ::finished) {
             stop()
             toast("动作 ${index + 1} 无法执行（可能超出屏幕），已停止")
+        }
+    }
+
+    /** Performs one action. [current] is the run it belongs to: stopping ends a held drag. */
+    private fun gesture(point: ClickPoint, current: Int, finished: () -> Unit, failed: () -> Unit) {
+        val start = Path().apply { moveTo(point.x.toFloat(), point.y.toFloat()) }
+        val path = Path(start).apply {
+            if (point.isSwipe) lineTo(point.endX!!.toFloat(), point.endY!!.toFloat())
         }
         if (point.isPinch) {
             val gesture = GestureDescription.Builder()
@@ -717,7 +883,7 @@ class ClickerService : AccessibilityService() {
                 }
                 gesture.addStroke(GestureDescription.StrokeDescription(finger, 0, point.holdMs))
             }
-            if (!send(gesture.build(), ::finished, ::finished)) failed()
+            if (!send(gesture.build(), finished, finished)) failed()
         } else if (Build.VERSION.SDK_INT >= 26 && point.isSwipe && point.holdBeforeMs > 0) {
             // Touch down, wait, then drag with the same finger. The wait is timed here
             // because Android reports a motionless unfinished stroke as done at once.
@@ -725,14 +891,14 @@ class ClickerService : AccessibilityService() {
             fun lift() {
                 send(down.continueStroke(start, 0, 1, false), onCancelled = {}) {}
             }
-            val accepted = send(down, onCancelled = ::finished) {
+            val accepted = send(down, onCancelled = finished) {
                 if (current != run) {
                     lift() // stopped meanwhile
                 } else {
                     val drag = Runnable {
                         releaseHold = null
                         val stroke = down.continueStroke(path, 0, point.holdMs, false)
-                        if (!send(stroke, ::finished, ::finished)) failed()
+                        if (!send(stroke, finished, finished)) failed()
                     }
                     releaseHold = {
                         releaseHold = null
@@ -743,7 +909,7 @@ class ClickerService : AccessibilityService() {
                 }
             }
             if (!accepted) failed()
-        } else if (!send(GestureDescription.StrokeDescription(path, 0, point.holdMs), ::finished, ::finished)) {
+        } else if (!send(GestureDescription.StrokeDescription(path, 0, point.holdMs), finished, finished)) {
             failed()
         }
     }
