@@ -58,6 +58,11 @@ data class ClickPoint(
 const val PINCH_INNER = 0.2f // the fingers never meet: this far from the centre
 const val PINCH_MS = 500L
 
+// When to stop by itself.
+const val STOP_NEVER = 0
+const val STOP_AFTER_MINUTES = 1
+const val STOP_AFTER_ROUNDS = 2
+
 /** What the user picks; stored only through the fields of [ClickPoint]. */
 enum class ActionType(val label: String, val icon: Int) {
     TAP("单击", R.drawable.ic_tap),
@@ -122,30 +127,52 @@ object PointStore {
         ProfileStore.update(context)
     }
 
+    fun loadStopType(context: Context) =
+        preferences(context).getInt("stopType", STOP_NEVER).coerceIn(STOP_NEVER, STOP_AFTER_ROUNDS)
+
+    fun loadStopValue(context: Context) = preferences(context).getFloat("stopValue", 10f)
+
+    fun saveStop(context: Context, type: Int, value: Float) {
+        preferences(context).edit().putInt("stopType", type).putFloat("stopValue", value).apply()
+        ProfileStore.update(context)
+    }
+
     fun load(context: Context): MutableList<ClickPoint> = try {
-        val array = JSONArray(preferences(context).getString("points", "[]"))
-        MutableList(array.length()) {
-            val item = array.getJSONObject(it)
-            val hasEnd = item.has("endX") && item.has("endY")
-            ClickPoint(
-                item.getInt("x"), item.getInt("y"),
-                item.getLong("interval").coerceIn(MIN_INTERVAL_MS, MAX_INTERVAL_MS),
-                // Points saved by 0.1.0 have no "hold".
-                item.optLong("hold", TAP_MS).coerceIn(MIN_HOLD_MS, MAX_HOLD_MS),
-                if (hasEnd) item.getInt("endX") else null,
-                if (hasEnd) item.getInt("endY") else null,
-                item.optLong("before", 0).coerceIn(0, MAX_HOLD_MS),
-                item.optInt("zoom", 0).coerceIn(-1, 1),
-                item.optJSONArray("path")?.let { flat ->
-                    List(flat.length() / 2) { i -> Point(flat.getInt(2 * i), flat.getInt(2 * i + 1)) }
-                }?.takeIf { it.size >= 2 && hasEnd },
-            )
-        }
+        decode(JSONArray(preferences(context).getString("points", "[]")))
     } catch (error: org.json.JSONException) {
         mutableListOf()
     }
 
+    /** Throws [org.json.JSONException] when an entry is not an action. */
+    fun decode(array: JSONArray): MutableList<ClickPoint> = MutableList(array.length()) {
+        val item = array.getJSONObject(it)
+        val hasEnd = item.has("endX") && item.has("endY")
+        // Imported files may hold anything; a gesture cannot use negative positions.
+        fun coordinate(value: Int) = value.coerceIn(0, 20_000)
+        ClickPoint(
+            coordinate(item.getInt("x")), coordinate(item.getInt("y")),
+            item.getLong("interval").coerceIn(MIN_INTERVAL_MS, MAX_INTERVAL_MS),
+            // Points saved by 0.1.0 have no "hold".
+            item.optLong("hold", TAP_MS).coerceIn(MIN_HOLD_MS, MAX_HOLD_MS),
+            if (hasEnd) coordinate(item.getInt("endX")) else null,
+            if (hasEnd) coordinate(item.getInt("endY")) else null,
+            item.optLong("before", 0).coerceIn(0, MAX_HOLD_MS),
+            item.optInt("zoom", 0).coerceIn(-1, 1),
+            item.optJSONArray("path")?.let { flat ->
+                List(flat.length() / 2) { i ->
+                    Point(coordinate(flat.getInt(2 * i)), coordinate(flat.getInt(2 * i + 1)))
+                }
+            }?.takeIf { route -> route.size >= 2 && hasEnd },
+        )
+    }
+
     fun save(context: Context, points: List<ClickPoint>) {
+        val array = encode(points)
+        preferences(context).edit().putString("points", array.toString()).apply()
+        ProfileStore.update(context)
+    }
+
+    fun encode(points: List<ClickPoint>): JSONArray {
         val array = JSONArray()
         points.forEach {
             val item = JSONObject().put("x", it.x).put("y", it.y)
@@ -161,7 +188,6 @@ object PointStore {
             }
             array.put(item)
         }
-        preferences(context).edit().putString("points", array.toString()).apply()
-        ProfileStore.update(context)
+        return array
     }
 }

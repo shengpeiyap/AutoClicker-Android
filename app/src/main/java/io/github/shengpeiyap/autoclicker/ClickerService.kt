@@ -18,7 +18,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.text.InputType
 import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.MotionEvent
@@ -76,6 +75,12 @@ class ClickerService : AccessibilityService() {
     private var recordedEndAt = 0L // when the app last finished receiving a recorded action
     private var recordingLabel: TextView? = null
     private var busy = false // an action is being replayed; touches then are not the user's
+    private var rounds = 0 // full rounds done in sequence mode
+    private var shownHeight = 0 // the screen height the bar was built for
+    private val timeUp = Runnable {
+        stop()
+        toast("时间到，已停止")
+    }
 
     private val screenOff = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -110,6 +115,11 @@ class ClickerService : AccessibilityService() {
             toast("屏幕方向改变，已停止")
         }
         stopRecording()
+        // Rebuilt, so it fits the new screen height.
+        if (bar != null && resources.displayMetrics.heightPixels != shownHeight) {
+            hideControls()
+            showControls()
+        }
     }
 
     // ---- floating controls ----
@@ -143,11 +153,15 @@ class ClickerService : AccessibilityService() {
     private fun modeIcon() = if (sequence) R.drawable.ic_sequence else R.drawable.ic_timer
 
     /** Long pressing any button says what it does. */
+    /** 48 dp, smaller where eight of them would not fit (a phone held sideways). */
+    private fun buttonSize() = minOf(dp(48), resources.displayMetrics.heightPixels / 8)
+
     private fun barButton(icon: Int, description: String) = ImageView(this).apply {
         setImageResource(icon)
         contentDescription = description
-        setPadding(dp(12), dp(12), dp(12), dp(12))
-        layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+        val size = buttonSize()
+        setPadding(size / 4, size / 4, size / 4, size / 4)
+        layoutParams = LinearLayout.LayoutParams(size, size)
         setOnLongClickListener {
             toast(contentDescription.toString())
             true
@@ -156,6 +170,7 @@ class ClickerService : AccessibilityService() {
 
     fun showControls() {
         if (bar != null) return
+        shownHeight = resources.displayMetrics.heightPixels
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = background(0xE6333333.toInt(), 14)
@@ -167,7 +182,7 @@ class ClickerService : AccessibilityService() {
             val screen = resources.displayMetrics
             // Clamped, so a position saved in another orientation stays reachable.
             x = saved.getInt("x", dp(8)).coerceIn(0, screen.widthPixels - dp(48))
-            y = saved.getInt("y", dp(160)).coerceIn(0, screen.heightPixels - dp(384))
+            y = saved.getInt("y", dp(160)).coerceIn(0, maxOf(0, screen.heightPixels - buttonSize() * 8))
         }
 
         val handle = barButton(R.drawable.ic_move, "拖动控制条")
@@ -180,16 +195,8 @@ class ClickerService : AccessibilityService() {
         }
         val record = barButton(R.drawable.ic_record, "录制").apply { setOnClickListener { toggleRecording() } }
         sequence = PointStore.loadSequence(this)
-        val mode = barButton(modeIcon(), modeName())
-        mode.setOnClickListener {
-            closeAddMenu()
-            closeEditor()
-            sequence = !sequence
-            PointStore.saveSequence(this, sequence)
-            mode.setImageResource(modeIcon())
-            mode.contentDescription = modeName()
-            toast(modeName())
-        }
+        val mode = barButton(modeIcon(), "运行设置")
+        mode.setOnClickListener { showRunSettings() }
         val add = barButton(R.drawable.ic_add, "添加动作").apply { setOnClickListener { toggleAddMenu() } }
         val remove = barButton(R.drawable.ic_delete, "删除最后一个动作").apply {
             setOnClickListener {
@@ -445,7 +452,7 @@ class ClickerService : AccessibilityService() {
         val params = overlayParams(dp(120), WindowManager.LayoutParams.WRAP_CONTENT).apply {
             // Beside the add button, on whichever side has room.
             x = if (anchor.x < screen.widthPixels / 2) anchor.x + dp(56) else anchor.x - dp(128)
-            y = (anchor.y + dp(192)).coerceIn(0, maxOf(0, screen.heightPixels - height))
+            y = (anchor.y + buttonSize() * 4).coerceIn(0, maxOf(0, screen.heightPixels - height))
         }
         addMenu = menu
         windows.addView(menu, params)
@@ -484,12 +491,7 @@ class ClickerService : AccessibilityService() {
                 }
             })
         }
-        val params = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(96)
-        }
-        editor = panel
-        windows.addView(panel, params)
+        showPanel(panel, 96)
     }
 
     private fun add(point: ClickPoint) {
@@ -514,16 +516,8 @@ class ClickerService : AccessibilityService() {
     private fun seconds(millis: Long) =
         java.math.BigDecimal.valueOf(millis, 3).stripTrailingZeros().toPlainString()
 
-    private fun modeName() = if (sequence) "顺序执行：按 1→2→3 一圈一圈做" else "独立计时：每个动作按自己的间隔做"
 
-    private fun secondsInput(millis: Long) = EditText(this).apply {
-        inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
-        setText(seconds(millis))
-        setTextColor(Color.BLACK)
-        setSelectAllOnFocus(true)
-    }
-
-    private fun millisOf(input: EditText) =
+    private fun millisOf(input: TextView) =
         input.text.toString().toDoubleOrNull()?.let { (it * 1000).roundToLong() }
 
     private fun showEditor(index: Int) {
@@ -532,9 +526,10 @@ class ClickerService : AccessibilityService() {
         closeEditor()
         val point = points[index]
         var type = point.type
-        val interval = secondsInput(point.intervalMs)
-        val hold = secondsInput(point.holdMs)
-        val before = secondsInput(point.holdBeforeMs)
+        val pad = NumberPad(this)
+        val interval = pad.field(seconds(point.intervalMs))
+        val hold = pad.field(seconds(point.holdMs))
+        val before = pad.field(seconds(point.holdBeforeMs))
         fun caption(value: String, size: Float = 14f) = TextView(this).apply {
             text = value
             textSize = size
@@ -588,8 +583,8 @@ class ClickerService : AccessibilityService() {
                     type = option
                     // Back to the saved times for the original type, the usual ones otherwise.
                     val original = option == point.type
-                    hold.setText(seconds(if (original) point.holdMs else option.defaultHoldMs))
-                    before.setText(seconds(if (original) point.holdBeforeMs else option.defaultHoldBeforeMs))
+                    hold.text = seconds(if (original) point.holdMs else option.defaultHoldMs)
+                    before.text = seconds(if (original) point.holdBeforeMs else option.defaultHoldBeforeMs)
                     refresh()
                 }
             }
@@ -638,22 +633,32 @@ class ClickerService : AccessibilityService() {
             addView(before)
             addView(holdCaption)
             addView(hold)
+            addView(pad)
             addView(buttons)
         }
         refresh()
-        // Focusable so the keyboard can open; kept near the top so it is not covered.
-        val params = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT).apply {
-            flags = flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(64)
-        }
-        editor = panel
-        windows.addView(panel, params)
+        showPanel(panel, 48)
     }
 
     private fun closeEditor() {
         editor?.let(windows::removeView)
         editor = null
+    }
+
+    /** Shows [content] near the top; it scrolls where the screen is too short for it. */
+    private fun showPanel(content: View, top: Int, focusable: Boolean = false) {
+        val screenHeight = resources.displayMetrics.heightPixels
+        val short = screenHeight < dp(720)
+        val scroller = ScrollView(this).apply { addView(content) }
+        val params = overlayParams(
+            dp(300), if (short) screenHeight - dp(24) else WindowManager.LayoutParams.WRAP_CONTENT,
+        ).apply {
+            if (focusable) flags = flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = if (short) dp(12) else dp(top)
+        }
+        editor = scroller
+        windows.addView(scroller, params)
     }
 
     // ---- profiles ----
@@ -672,7 +677,6 @@ class ClickerService : AccessibilityService() {
         points.addAll(PointStore.load(this))
         sequence = PointStore.loadSequence(this)
         modeButton?.setImageResource(modeIcon())
-        modeButton?.contentDescription = modeName()
         reload()
     }
 
@@ -715,31 +719,6 @@ class ClickerService : AccessibilityService() {
         }
         val row = { LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f) }
 
-        val name = EditText(this).apply {
-            hint = "给这套动作起个名字"
-            setText(current)
-            isSingleLine = true
-            setTextColor(Color.BLACK)
-            setHintTextColor(Color.GRAY)
-        }
-        var overwriting: String? = null
-        val save = button("另存为") {
-            val chosen = name.text.toString().trim()
-            when {
-                chosen.isEmpty() -> toast("请先输入名字")
-                points.isEmpty() -> toast("还没有动作可以保存")
-                chosen != current && chosen != overwriting && chosen in ProfileStore.names(this) -> {
-                    overwriting = chosen
-                    toast("已有“$chosen”，再按一次覆盖它")
-                }
-                else -> {
-                    ProfileStore.saveAs(this, chosen)
-                    closeEditor()
-                    toast("已保存“$chosen”")
-                }
-            }
-        }
-
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val names = ProfileStore.names(this)
         for (saved in names) {
@@ -764,8 +743,9 @@ class ClickerService : AccessibilityService() {
             background = background(0xFFF5F5F5.toInt(), 14)
             addView(caption("方案", 18f))
             addView(caption(if (current == null) "当前动作还没保存" else "当前：$current（改动会自动存进去）"))
-            addView(name)
-            addView(save)
+            addView(button("另存为…") {
+                if (points.isEmpty()) toast("还没有动作可以保存") else showNaming()
+            })
             if (names.isEmpty()) {
                 addView(caption("还没有保存过方案"))
             } else {
@@ -784,14 +764,152 @@ class ClickerService : AccessibilityService() {
                 addView(button("关闭") { closeEditor() }, row())
             })
         }
-        // Focusable so the keyboard can open; kept near the top so it is not covered.
-        val params = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT).apply {
-            flags = flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(64)
+        showPanel(panel, 64)
+    }
+
+    /** The only panel that takes the focus, for the keyboard. */
+    private fun showNaming() {
+        closeEditor()
+        val current = ProfileStore.current(this)
+        val name = EditText(this).apply {
+            hint = "给这套动作起个名字"
+            setText(current)
+            isSingleLine = true
+            setTextColor(Color.BLACK)
+            setHintTextColor(Color.GRAY)
         }
-        editor = panel
-        windows.addView(panel, params)
+        var overwriting: String? = null
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(8))
+            background = background(0xFFF5F5F5.toInt(), 14)
+            addView(name)
+            addView(Button(context).apply {
+                text = "保存"
+                setOnClickListener {
+                    val chosen = name.text.toString().trim()
+                    when {
+                        chosen.isEmpty() -> toast("请先输入名字")
+                        chosen != current && chosen != overwriting &&
+                            chosen in ProfileStore.names(this@ClickerService) -> {
+                            overwriting = chosen
+                            toast("已有“$chosen”，再按一次覆盖它")
+                        }
+                        else -> {
+                            ProfileStore.saveAs(this@ClickerService, chosen)
+                            closeEditor()
+                            toast("已保存“$chosen”")
+                        }
+                    }
+                }
+            })
+            addView(Button(context).apply {
+                text = "取消"
+                setOnClickListener { closeEditor() }
+            })
+        }
+        showPanel(panel, 64, focusable = true)
+    }
+
+    // ---- run settings ----
+
+    private fun showRunSettings() {
+        if (running) return
+        closeAddMenu()
+        closeEditor()
+        var stopType = PointStore.loadStopType(this)
+        var inOrder = sequence
+        val pad = NumberPad(this)
+        val number = PointStore.loadStopValue(this)
+        val value = pad.field(if (number % 1f == 0f) number.toInt().toString() else number.toString())
+        fun caption(label: String, size: Float = 14f) = TextView(this).apply {
+            text = label
+            textSize = size
+            setTextColor(Color.BLACK)
+            setPadding(0, dp(6), 0, dp(4))
+        }
+        fun choice(label: String, chosen: () -> Unit) = TextView(this).apply {
+            text = label
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setOnClickListener { chosen() }
+        }
+        val modes = mutableListOf<TextView>()
+        val stops = mutableListOf<TextView>()
+        val unit = caption("")
+        val explanation = caption("")
+        fun refresh() {
+            fun paint(view: TextView, on: Boolean) {
+                view.isSelected = on
+                view.background = background(if (on) 0xFFB3261E.toInt() else 0xFF777777.toInt(), 8)
+            }
+            paint(modes[0], !inOrder)
+            paint(modes[1], inOrder)
+            explanation.text = if (inOrder) "按 1→2→3 一圈一圈做" else "每个动作按自己的间隔做"
+            // Rounds only exist when the actions run in order.
+            stops[2].visibility = if (inOrder) View.VISIBLE else View.GONE
+            if (!inOrder && stopType == STOP_AFTER_ROUNDS) stopType = STOP_NEVER
+            stops.forEachIndexed { type, view -> paint(view, type == stopType) }
+            val timed = stopType != STOP_NEVER
+            value.visibility = if (timed) View.VISIBLE else View.GONE
+            unit.visibility = value.visibility
+            if (!timed) pad.visibility = View.GONE
+            unit.text = if (stopType == STOP_AFTER_MINUTES) "分钟后停止" else "圈后停止"
+        }
+        fun row(views: List<TextView>) = LinearLayout(this).apply {
+            views.forEach {
+                addView(it, LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(dp(2), 0, dp(2), 0) })
+            }
+        }
+        modes.add(choice("独立计时") { inOrder = false; refresh() })
+        modes.add(choice("顺序执行") { inOrder = true; refresh() })
+        listOf("一直运行", "按时间", "按圈数").forEachIndexed { type, label ->
+            stops.add(choice(label) { stopType = type; refresh() })
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(8))
+            background = background(0xFFF5F5F5.toInt(), 14)
+            addView(caption("执行方式", 18f))
+            addView(row(modes))
+            addView(explanation)
+            addView(caption("自动停止", 18f))
+            addView(row(stops))
+            addView(value)
+            addView(unit)
+            addView(pad)
+            addView(LinearLayout(context).apply {
+                gravity = Gravity.END
+                addView(Button(context).apply {
+                    text = "取消"
+                    setOnClickListener { closeEditor() }
+                })
+                addView(Button(context).apply {
+                    text = "确定"
+                    setOnClickListener {
+                        val entered = value.text.toString().toFloatOrNull()
+                        val valid = when (stopType) {
+                            STOP_AFTER_MINUTES -> entered != null && entered in 0.1f..1440f
+                            STOP_AFTER_ROUNDS -> entered != null && entered % 1f == 0f && entered in 1f..100000f
+                            else -> true
+                        }
+                        if (!valid) {
+                            toast(if (stopType == STOP_AFTER_ROUNDS) "圈数请输入 1 到 100000 的整数" else "时间请输入 0.1 到 1440 分钟")
+                        } else {
+                            val kept = if (stopType == STOP_NEVER) PointStore.loadStopValue(this@ClickerService) else entered!!
+                            sequence = inOrder
+                            PointStore.saveSequence(this@ClickerService, sequence)
+                            PointStore.saveStop(this@ClickerService, stopType, kept)
+                            modeButton?.setImageResource(modeIcon())
+                            closeEditor()
+                        }
+                    }
+                })
+            })
+        }
+        refresh()
+        showPanel(panel, 64)
     }
 
     // ---- recording ----
@@ -846,12 +964,7 @@ class ClickerService : AccessibilityService() {
                 setOnClickListener { closeEditor() }
             })
         }
-        val params = overlayParams(dp(300), WindowManager.LayoutParams.WRAP_CONTENT).apply {
-            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(96)
-        }
-        editor = panel
-        windows.addView(panel, params)
+        showPanel(panel, 96)
     }
 
     /**
@@ -1010,7 +1123,6 @@ class ClickerService : AccessibilityService() {
         sequence = true
         PointStore.saveSequence(this, sequence)
         modeButton?.setImageResource(modeIcon())
-        modeButton?.contentDescription = modeName()
         toast("录好了 $recorded 步，按 ▶ 按顺序播放")
     }
 
@@ -1074,6 +1186,10 @@ class ClickerService : AccessibilityService() {
         run++
         due = LongArray(points.size) { SystemClock.uptimeMillis() }
         step = 0
+        rounds = 0
+        if (PointStore.loadStopType(this) == STOP_AFTER_MINUTES) {
+            handler.postDelayed(timeUp, (PointStore.loadStopValue(this) * 60_000).toLong())
+        }
         setRunningLook(true)
         // Give the windows a moment to become click-through.
         scheduleNext(run, 200)
@@ -1084,6 +1200,7 @@ class ClickerService : AccessibilityService() {
         running = false
         run++
         scheduled?.let(handler::removeCallbacks)
+        handler.removeCallbacks(timeUp)
         releaseHold?.invoke()
         setRunningLook(false)
     }
@@ -1105,6 +1222,14 @@ class ClickerService : AccessibilityService() {
             if (current != run) return
             // In sequence mode the wait after this action delays the next one instead.
             if (sequence) step = (index + 1) % points.size
+            if (sequence && step == 0 && PointStore.loadStopType(this) == STOP_AFTER_ROUNDS) {
+                rounds++
+                if (rounds >= PointStore.loadStopValue(this)) {
+                    stop()
+                    toast("已跑完 $rounds 圈，停止")
+                    return
+                }
+            }
             due[if (sequence) step else index] = SystemClock.uptimeMillis() + point.intervalMs
             scheduleNext(current)
         }
