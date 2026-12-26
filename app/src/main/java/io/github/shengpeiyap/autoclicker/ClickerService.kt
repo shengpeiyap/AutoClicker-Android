@@ -45,6 +45,8 @@ class ClickerService : AccessibilityService() {
             private set
         // For the recording layer to become click-through. 30 ms was too short on a real phone.
         private const val FORWARD_DELAY_MS = 100L
+        private const val BAR_BUTTONS = 9
+        private const val SMALL_BAR_BUTTONS = 3
         private const val RECORD_ONLY_MIN_WAIT_MS = 500L
     }
 
@@ -77,6 +79,9 @@ class ClickerService : AccessibilityService() {
     private var busy = false // an action is being replayed; touches then are not the user's
     private var rounds = 0 // full rounds done in sequence mode
     private var shownHeight = 0 // the screen height the bar was built for
+    private var collapsed = false // only move, start and expand are shown; no markers
+    private var collapseButton: ImageView? = null
+    private var smallY: Int? = null // where the small bar was, if expanding had to move it up
     private val timeUp = Runnable {
         stop()
         toast("时间到，已停止")
@@ -152,10 +157,10 @@ class ClickerService : AccessibilityService() {
 
     private fun modeIcon() = if (sequence) R.drawable.ic_sequence else R.drawable.ic_timer
 
-    /** Long pressing any button says what it does. */
-    /** 48 dp, smaller where eight of them would not fit (a phone held sideways). */
-    private fun buttonSize() = minOf(dp(48), resources.displayMetrics.heightPixels / 8)
+    /** 48 dp, smaller where the whole bar would not fit (a phone held sideways). */
+    private fun buttonSize() = minOf(dp(48), resources.displayMetrics.heightPixels / BAR_BUTTONS)
 
+    /** Long pressing any button says what it does. */
     private fun barButton(icon: Int, description: String) = ImageView(this).apply {
         setImageResource(icon)
         contentDescription = description
@@ -182,11 +187,13 @@ class ClickerService : AccessibilityService() {
             val screen = resources.displayMetrics
             // Clamped, so a position saved in another orientation stays reachable.
             x = saved.getInt("x", dp(8)).coerceIn(0, screen.widthPixels - dp(48))
-            y = saved.getInt("y", dp(160)).coerceIn(0, maxOf(0, screen.heightPixels - buttonSize() * 8))
+            val buttons = if (collapsed) SMALL_BAR_BUTTONS else BAR_BUTTONS
+            y = saved.getInt("y", dp(160)).coerceIn(0, maxOf(0, screen.heightPixels - buttonSize() * buttons))
         }
 
         val handle = barButton(R.drawable.ic_move, "拖动控制条")
         makeDraggable(handle, layout, params, onDrop = {
+            smallY = null
             getSharedPreferences("bar", Context.MODE_PRIVATE).edit()
                 .putInt("x", params.x).putInt("y", params.y).apply()
         }, onTap = {}, onMove = ::closeAddMenu)
@@ -207,7 +214,11 @@ class ClickerService : AccessibilityService() {
         }
         val profiles = barButton(R.drawable.ic_folder, "方案").apply { setOnClickListener { showProfiles() } }
         val close = barButton(R.drawable.ic_close, "关闭控制条").apply { setOnClickListener { hideControls() } }
-        listOf(handle, play, record, mode, add, remove, profiles, close).forEach(layout::addView)
+        val collapse = barButton(R.drawable.ic_collapse, "收起").apply {
+            setOnClickListener { setCollapsed(!collapsed) }
+        }
+        listOf(handle, play, collapse, record, mode, add, remove, profiles, close).forEach(layout::addView)
+        collapseButton = collapse
 
         playButton = play
         recordButton = record
@@ -226,6 +237,7 @@ class ClickerService : AccessibilityService() {
         ).apply { flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE })
         windows.addView(layout, params)
         points.indices.forEach(::addMarker)
+        applyCollapsed()
         if (!getSharedPreferences("bar", Context.MODE_PRIVATE).getBoolean("legend", false)) showLegend()
     }
 
@@ -241,6 +253,45 @@ class ClickerService : AccessibilityService() {
         bar?.let(windows::removeView)
         bar = null
         playButton = null
+        collapseButton = null
+        smallY = null
+    }
+
+    /** Shrinks the bar and hides the markers, so the screen underneath can be seen. */
+    private fun setCollapsed(small: Boolean) {
+        val controls = bar ?: return
+        val params = barParams ?: return
+        // A bigger bar could cover an action, and the next tap would then press the bar.
+        if (running && !small) {
+            toast("请先停止，再展开")
+            return
+        }
+        closeAddMenu()
+        closeEditor()
+        collapsed = small
+        if (small) {
+            smallY?.let { params.y = it }
+            smallY = null
+        } else {
+            val lowest = maxOf(0, resources.displayMetrics.heightPixels - buttonSize() * BAR_BUTTONS)
+            if (params.y > lowest) {
+                smallY = params.y
+                params.y = lowest
+            }
+        }
+        applyCollapsed()
+        windows.updateViewLayout(controls, params)
+    }
+
+    private fun applyCollapsed() {
+        val shown = if (collapsed) View.GONE else View.VISIBLE
+        editButtons.forEach { it.visibility = shown }
+        collapseButton?.apply {
+            setImageResource(if (collapsed) R.drawable.ic_expand else R.drawable.ic_collapse)
+            contentDescription = if (collapsed) "展开" else "收起"
+        }
+        markers.flatten().forEach { it.visibility = shown }
+        lines?.visibility = shown
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -452,7 +503,7 @@ class ClickerService : AccessibilityService() {
         val params = overlayParams(dp(120), WindowManager.LayoutParams.WRAP_CONTENT).apply {
             // Beside the add button, on whichever side has room.
             x = if (anchor.x < screen.widthPixels / 2) anchor.x + dp(56) else anchor.x - dp(128)
-            y = (anchor.y + buttonSize() * 4).coerceIn(0, maxOf(0, screen.heightPixels - height))
+            y = (anchor.y + buttonSize() * 5).coerceIn(0, maxOf(0, screen.heightPixels - height))
         }
         addMenu = menu
         windows.addView(menu, params)
@@ -1047,6 +1098,10 @@ class ClickerService : AccessibilityService() {
         (editButtons.filter { it !== recordButton && it !== editButtons.last() } + playButton).forEach {
             it?.isEnabled = !active
             it?.alpha = if (active) 0.3f else 1f
+        }
+        collapseButton?.apply {
+            isEnabled = !active
+            alpha = if (active) 0.3f else 1f
         }
         bar?.keepScreenOn = active
     }

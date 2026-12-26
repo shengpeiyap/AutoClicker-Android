@@ -11,6 +11,7 @@ import kotlin.math.roundToInt
 private val LEGEND = listOf(
     R.drawable.ic_move to "按住拖动控制条",
     R.drawable.ic_play to "开始；运行时变成 ■ 停止",
+    R.drawable.ic_collapse to "收起：只留移动、开始和展开，圆点一起隐藏",
     R.drawable.ic_record to "录制：你的操作会变成圆点，再按一下结束",
     R.drawable.ic_timer to "运行设置（独立计时）：按一下选执行方式和自动停止",
     R.drawable.ic_sequence to "运行设置（顺序执行）：按 1→2→3 一圈一圈做",
